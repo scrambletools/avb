@@ -56,7 +56,7 @@ They are on crates.io:
 
 ```toml
 [dependencies]
-atdecc = "0.1"
+atdecc = "0.3"
 ```
 
 To change them together with an app that uses them, point the app at a
