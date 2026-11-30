@@ -1,7 +1,7 @@
 //! Stream formats (IEEE 1722-2016, Annex I; IEEE 1722.1-2021, 7.3.3):
 //! the 64-bit description of what a stream carries, decoded for the
-//! formats audio devices use, and whether a talker's stream suits a
-//! listener.
+//! formats audio devices use and the compressed video cameras send, and
+//! whether a talker's stream suits a listener.
 
 use core::fmt;
 
@@ -13,7 +13,18 @@ pub struct StreamFormat(pub u64);
 mod subtype {
     pub const IEC_61883_IIDC: u8 = 0x00;
     pub const AAF: u8 = 0x02;
+    pub const CVF: u8 = 0x03;
     pub const CRF: u8 = 0x04;
+    pub const SVF: u8 = 0x06;
+    pub const RVF: u8 = 0x07;
+}
+
+/// A CVF stream format's format (IEEE 1722-2016, Table 19), and the
+/// format subtypes of RFC payload formats (Table 20).
+mod cvf {
+    pub const RFC: u8 = 0x02;
+    pub const MJPEG: u8 = 0x00;
+    pub const H264: u8 = 0x01;
 }
 
 /// What a stream format describes.
@@ -25,6 +36,9 @@ pub enum FormatKind {
     Iec61883_6(Iec61883_6),
     /// Clock Reference Format (I.2.6).
     Crf(Crf),
+    /// Compressed Video Format (I.2.5) in MJPEG or H.264. JPEG 2000, and
+    /// formats 1722 reserves, are [`Other`](Self::Other).
+    Cvf(Cvf),
     /// A vendor defined format (v set).
     Vendor,
     /// Another AVTP subtype, not decoded.
@@ -81,6 +95,29 @@ pub struct Crf {
     pub timestamps_per_pdu: u8,
     pub pull: u8,
     pub base_frequency: u32,
+}
+
+/// A CVF stream format, by the RFC payload format its frames carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cvf {
+    /// Motion JPEG, RFC 2435 (8.4, I.2.5.2).
+    Mjpeg(Mjpeg),
+    /// H.264, RFC 6184 (8.5, I.2.5.3). Its pictures carry their own size
+    /// and scan, so its format says no more.
+    H264,
+}
+
+/// An MJPEG stream format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mjpeg {
+    /// RFC 2435's type: 0 for 4:2:2, 1 for 4:2:0.
+    pub jpeg_type: u8,
+    /// Width and height in pixels, the format's fields of eight-pixel
+    /// blocks times eight: 2040 at most, and 0 where a field is.
+    pub width: u16,
+    pub height: u16,
+    /// Pictures are whole frames, not interlaced fields (the p flag).
+    pub progressive: bool,
 }
 
 impl StreamFormat {
@@ -147,6 +184,20 @@ impl StreamFormat {
                     base_frequency: low & 0x1fff_ffff,
                 })
             }
+            // Format and format subtype, then MJPEG's p flag, a reserved
+            // octet, its type, and its width and height in blocks of eight.
+            subtype::CVF => match (self.octet(1), self.octet(2)) {
+                (cvf::RFC, cvf::MJPEG) => FormatKind::Cvf(Cvf::Mjpeg(Mjpeg {
+                    jpeg_type: self.octet(5),
+                    width: u16::from(self.octet(6)) * 8,
+                    height: u16::from(self.octet(7)) * 8,
+                    progressive: self.octet(3) & 0x80 != 0,
+                })),
+                (cvf::RFC, cvf::H264) => FormatKind::Cvf(Cvf::H264),
+                _ => FormatKind::Other {
+                    subtype: subtype::CVF,
+                },
+            },
             other => FormatKind::Other { subtype: other },
         }
     }
@@ -186,6 +237,13 @@ impl StreamFormat {
     /// Whether the stream carries a media clock rather than audio.
     pub fn is_clock(self) -> bool {
         matches!(self.kind(), FormatKind::Crf(_))
+    }
+
+    /// Whether the stream carries video: compressed (CVF), SDI (SVF) or
+    /// raw (RVF), in any codec, decoded here or not. A video stream
+    /// [suits](Self::suits) a listener only in the very same format.
+    pub fn is_video(self) -> bool {
+        matches!(self.octet(0), subtype::CVF | subtype::SVF | subtype::RVF)
     }
 
     /// The bandwidth the stream takes on an Ethernet link in bits per
@@ -295,7 +353,8 @@ impl StreamFormat {
 
     /// Whether a stream in `self`, a talker's current format, can be
     /// received by a stream input that supports `listener`: the same
-    /// format, or one the listener takes with fewer channels.
+    /// format, or one the listener takes with fewer channels. Video,
+    /// clocks and the rest suit only the same format.
     pub fn suits(self, listener: StreamFormat) -> bool {
         if self == listener {
             return true;
@@ -540,6 +599,19 @@ impl fmt::Display for StreamFormat {
                     interval => write!(formatter, ", every {interval} {event}s"),
                 }
             }
+            // "MJPEG 1920×1080 progressive".
+            FormatKind::Cvf(Cvf::Mjpeg(jpeg)) => {
+                formatter.write_str("MJPEG")?;
+                if jpeg.width > 0 && jpeg.height > 0 {
+                    write!(formatter, " {}×{}", jpeg.width, jpeg.height)?;
+                }
+                formatter.write_str(if jpeg.progressive {
+                    " progressive"
+                } else {
+                    " interlaced"
+                })
+            }
+            FormatKind::Cvf(Cvf::H264) => formatter.write_str("H.264"),
             FormatKind::Vendor => write!(formatter, "vendor format 0x{:016x}", self.0),
             FormatKind::Other { subtype } => {
                 write!(
@@ -676,6 +748,99 @@ mod tests {
             StreamFormat(0x0420_0101_2000_0018).to_string(),
             "CRF video frame 24 Hz × 1/1.001, every frame"
         );
+    }
+
+    #[test]
+    fn decodes_compressed_video() {
+        // esp-cam's two formats: 4:2:0 MJPEG at 1080p, and H.264.
+        let mjpeg = StreamFormat(0x0302_0080_0001_f087);
+        assert_eq!(
+            mjpeg.kind(),
+            FormatKind::Cvf(Cvf::Mjpeg(Mjpeg {
+                jpeg_type: 1,
+                width: 1920,
+                height: 1080,
+                progressive: true,
+            }))
+        );
+        assert_eq!(mjpeg.to_string(), "MJPEG 1920×1080 progressive");
+        let h264 = StreamFormat(0x0302_0100_0000_0000);
+        assert_eq!(h264.kind(), FormatKind::Cvf(Cvf::H264));
+        assert_eq!(h264.to_string(), "H.264");
+        // Interlaced 4:2:2, the largest size, and no size.
+        assert_eq!(
+            StreamFormat(0x0302_0000_0000_5a48).to_string(),
+            "MJPEG 720×576 interlaced"
+        );
+        assert_eq!(
+            StreamFormat(0x0302_0080_0001_ffff).to_string(),
+            "MJPEG 2040×2040 progressive"
+        );
+        assert_eq!(
+            StreamFormat(0x0302_0080_0000_0000).to_string(),
+            "MJPEG progressive"
+        );
+        // JPEG 2000, and a format and a format subtype 1722 reserves, are
+        // left as they are.
+        for other in [
+            0x0302_0280_0000_0000,
+            0x0301_0000_0000_0000,
+            0x0302_0300_0000_0000,
+        ] {
+            assert_eq!(
+                StreamFormat(other).kind(),
+                FormatKind::Other { subtype: 0x03 }
+            );
+        }
+        assert_eq!(
+            StreamFormat(0x0302_0280_0000_0000).to_string(),
+            "subtype 0x03 format 0x0302028000000000"
+        );
+        // A vendor's format is its own, whatever its subtype bits.
+        assert_eq!(
+            StreamFormat(0x8302_0100_0000_0000).kind(),
+            FormatKind::Vendor
+        );
+    }
+
+    #[test]
+    fn video_is_told_apart_and_suits_only_itself() {
+        let mjpeg = StreamFormat(0x0302_0080_0001_f087);
+        let mjpeg_422 = StreamFormat(0x0302_0080_0000_f087);
+        let mjpeg_720p = StreamFormat(0x0302_0080_0001_a05a);
+        let h264 = StreamFormat(0x0302_0100_0000_0000);
+        let jpeg2000 = StreamFormat(0x0302_0280_0000_0000);
+        // SDI and raw video, by their subtypes alone.
+        let sdi = StreamFormat(0x0600_0000_0000_0000);
+        let raw = StreamFormat(0x0700_0000_0000_0000);
+        for video in [mjpeg, h264, jpeg2000, sdi, raw] {
+            assert!(video.is_video(), "{video:?}");
+            assert!(!video.is_clock() && !video.is_class_b(), "{video:?}");
+            assert_eq!(video.sample_rate(), None, "{video:?}");
+            assert_eq!(video.channels(), None, "{video:?}");
+            assert_eq!(video.wire_bandwidth(), None, "{video:?}");
+        }
+        for other in [
+            StreamFormat(0x0205_0220_0200_6000),
+            StreamFormat(0x00a0_0208_4000_0800),
+            StreamFormat(0x0410_6001_0000_bb80),
+            StreamFormat(0x8302_0100_0000_0000),
+            StreamFormat(0x0500_0000_0000_0000),
+        ] {
+            assert!(!other.is_video(), "{other:?}");
+        }
+        // Only the very same format suits, admits or fits.
+        assert!(mjpeg.suits(mjpeg));
+        assert!(!mjpeg.suits(mjpeg_720p), "another size");
+        assert!(!mjpeg.suits(mjpeg_422), "another sampling");
+        assert!(!h264.suits(mjpeg));
+        assert!(mjpeg.admits(mjpeg) && !mjpeg.admits(mjpeg_720p));
+        assert_eq!(mjpeg.adapted(mjpeg_720p), mjpeg);
+        assert!(!mjpeg.same_but_rate(mjpeg_720p));
+        assert!(!mjpeg.same_but_rate_and_channels(mjpeg_720p));
+        assert_eq!(fit(h264, h264, [h264]), Fit::Matches);
+        assert_eq!(fit(h264, mjpeg, [mjpeg, h264]), Fit::InputMustChange);
+        assert_eq!(fit(mjpeg_720p, mjpeg, [mjpeg, h264]), Fit::Incompatible);
     }
 
     #[test]
