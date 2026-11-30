@@ -69,6 +69,7 @@ name = "avb-stream"
 version = "0.4.1"
 dependencies = [
  "atdecc",
+ "avb-mrp",
  "avb-net",
  "cpal",
  "gptp",

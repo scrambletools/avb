@@ -1,6 +1,6 @@
 [package]
 name = "avb-stream"
-description = "AVTP audio streams: AAF and AM824 talkers and listeners paced on gPTP time, CRF media clocks, with audio through cpal"
+description = "AVTP audio streams: AAF and AM824 talkers and listeners paced on gPTP time, CRF media clocks, with audio through cpal; and compressed video (CVF) received"
 version = "0.4.1"
 categories = ["network-programming", "multimedia::audio"]
 keywords = ["avb", "avtp", "aaf", "milan", "1722"]
@@ -20,5 +20,6 @@ cpal = "0.18"
 gptp = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+avb-mrp = { workspace = true, features = ["std"] }
 gptp = { workspace = true, features = ["std"] }
 libc = "0.2"

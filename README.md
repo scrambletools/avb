@@ -15,7 +15,7 @@ daemon, a GUI, or firmware on a microcontroller.
 | `avb-lite` | The AVB Lite profile: CVU SRP's declarations, admission and escalation; gptp weighs the fallback |
 | `avb-mrp` | IEEE 802.1Q MRP (applicant, registrar, LeaveAll, periodic timers), MSRP and MVRP, and a port's participant shared between programs on one computer; with the `bridge` feature, a bridge's MSRP and MVRP: attribute propagation between ports, stream admission, and the forwarding and idle slope changes that follow |
 | `avb-net` | Raw Ethernet for AVB: `raw-ether`'s interfaces, frames, multicast membership, hardware time stamps, the PTP hardware clock, link settings and captures, under the paths AVB crates use, and whole frames for AVTP streams |
-| `avb-stream` | AVTP audio: AAF and AM824 talkers and listeners paced on gPTP time, CRF media clock streams, and audio to and from the computer's devices through cpal |
+| `avb-stream` | AVTP audio: AAF and AM824 talkers and listeners paced on gPTP time, CRF media clock streams, and audio to and from the computer's devices through cpal; compressed video (CVF) received, H.264 and MJPEG pictures put back together and timed for a player, with the stream reserved on the port for a program with no entity of its own |
 
 `avb-endpointd`, the daemon that runs this computer's entities for any
 app, with `avb-pipewire` and `avb-netraw`, began here and is now in

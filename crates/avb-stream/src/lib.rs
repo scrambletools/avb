@@ -10,6 +10,12 @@
 //! between the two, the ratio steered by the fill of a buffer between
 //! them.
 //!
+//! Compressed video, CVF (8), is received: H.264 and MJPEG frames put back
+//! together picture by picture, each with the moment it is due on gPTP
+//! time, for a player to decode and show (`cvf`), the stream reserved on
+//! the port by a program with no entity of its own (`reservation`, on
+//! Linux).
+//!
 //! With `AVB_STREAM_TIMING` naming a file, each talker's thread writes
 //! there a line a second: how late it woke for its frames, how often it
 //! was already behind, how long building and sending them took, how late
@@ -22,6 +28,7 @@ pub mod am824;
 pub mod audio;
 pub mod clock;
 pub mod crf;
+pub mod cvf;
 pub mod formats;
 pub mod listener;
 mod lock;
@@ -29,6 +36,8 @@ pub mod media;
 mod meter;
 pub mod realtime;
 pub mod recovered;
+#[cfg(target_os = "linux")]
+pub mod reservation;
 pub mod talker;
 mod timing;
 
