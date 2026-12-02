@@ -1111,6 +1111,46 @@ fn a_media_clock_input_is_a_clock_source() {
     assert_eq!(network.listener.model().clock_source, 1);
 }
 
+/// A listener with a video input beside its audio one: it says it takes
+/// both kinds, the video input has no audio port, and a controller reads
+/// the compressed video formats it offers.
+#[test]
+fn a_video_input_takes_video_and_has_no_audio_port() {
+    use atdecc::adp::ListenerCapabilities;
+
+    const H264: StreamFormat = StreamFormat(0x0302_0100_0000_0000);
+    const MJPEG_640_480: StreamFormat = StreamFormat(0x0302_0080_0001_503c);
+    let mut network = Network::new();
+    let mut model = model(LISTENER, "Listener", false);
+    model.inputs.push(StreamModel {
+        name: "Video".into(),
+        formats: vec![H264, MJPEG_640_480],
+        current_format: H264,
+        channels: 0,
+    });
+    let mut listener = Entity::new(model, &[]);
+    listener.start(network.now);
+    network.listener = listener;
+    network.controller.discover(None);
+    network.run(3000);
+
+    let advertised = network.controller.entity(LISTENER).expect("discovered");
+    assert_eq!(
+        advertised.adp.listener_capabilities,
+        ListenerCapabilities::IMPLEMENTED
+            | ListenerCapabilities::AUDIO_SINK
+            | ListenerCapabilities::VIDEO_SINK
+    );
+    let read = network.controller.model(LISTENER).expect("read");
+    assert_eq!(read.state, EnumerationState::Complete);
+    let ports: Vec<_> = read.stream_ports(true).collect();
+    assert_eq!(ports.len(), 1, "the audio input's alone");
+    let video = read.streams(true).nth(1).expect("the video input");
+    assert_eq!(video.object_name, "Video");
+    assert_eq!(video.current_format, H264);
+    assert_eq!(video.formats().collect::<Vec<_>>(), [H264, MJPEG_640_480]);
+}
+
 /// A talker whose streams change takes over from itself: the controller
 /// reads its new model without it ever going offline or restarting.
 #[test]

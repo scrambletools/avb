@@ -1138,41 +1138,44 @@ impl Entity {
         }
     }
 
-    /// A talker, if it has outputs, of the kinds they send: audio, media
-    /// clock or both.
+    /// A talker, if it has outputs, of the kinds they send: audio, video
+    /// and media clock, any of them together.
     fn talker_capabilities(&self) -> TalkerCapabilities {
         let outputs = &self.model.outputs;
         let mut capabilities = TalkerCapabilities::default();
         if !outputs.is_empty() {
             capabilities |= TalkerCapabilities::IMPLEMENTED;
         }
-        if outputs
-            .iter()
-            .any(|output| !output.current_format.is_clock())
-        {
-            capabilities |= TalkerCapabilities::AUDIO_SOURCE;
-        }
-        if outputs
-            .iter()
-            .any(|output| output.current_format.is_clock())
-        {
-            capabilities |= TalkerCapabilities::MEDIA_CLOCK_SOURCE;
+        for output in outputs {
+            let format = output.current_format;
+            capabilities |= if format.is_clock() {
+                TalkerCapabilities::MEDIA_CLOCK_SOURCE
+            } else if format.is_video() {
+                TalkerCapabilities::VIDEO_SOURCE
+            } else {
+                TalkerCapabilities::AUDIO_SOURCE
+            };
         }
         capabilities
     }
 
-    /// A listener, if it has inputs, of the kinds they take.
+    /// A listener, if it has inputs, of the kinds they take: audio, video
+    /// and media clock, any of them together.
     fn listener_capabilities(&self) -> ListenerCapabilities {
         let inputs = &self.model.inputs;
         let mut capabilities = ListenerCapabilities::default();
         if !inputs.is_empty() {
             capabilities |= ListenerCapabilities::IMPLEMENTED;
         }
-        if inputs.iter().any(|input| !input.current_format.is_clock()) {
-            capabilities |= ListenerCapabilities::AUDIO_SINK;
-        }
-        if inputs.iter().any(|input| input.current_format.is_clock()) {
-            capabilities |= ListenerCapabilities::MEDIA_CLOCK_SINK;
+        for input in inputs {
+            let format = input.current_format;
+            capabilities |= if format.is_clock() {
+                ListenerCapabilities::MEDIA_CLOCK_SINK
+            } else if format.is_video() {
+                ListenerCapabilities::VIDEO_SINK
+            } else {
+                ListenerCapabilities::AUDIO_SINK
+            };
         }
         capabilities
     }

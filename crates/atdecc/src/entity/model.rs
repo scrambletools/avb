@@ -259,10 +259,11 @@ impl EndpointModel {
         let mut cluster = 0;
         let mut map = 0;
         for (input, streams) in [(true, &self.inputs), (false, &self.outputs)] {
-            let audio = streams
-                .iter()
-                .enumerate()
-                .filter(|(_, stream)| !stream.current_format.is_clock() && stream.channels > 0);
+            // A media clock or video stream has no audio port.
+            let audio = streams.iter().enumerate().filter(|(_, stream)| {
+                let format = stream.current_format;
+                !format.is_clock() && !format.is_video() && stream.channels > 0
+            });
             for (index, (stream, model)) in audio.enumerate() {
                 ports.push(Port {
                     input,
