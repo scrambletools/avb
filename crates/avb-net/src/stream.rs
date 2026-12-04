@@ -1,7 +1,9 @@
 //! Whole frames for media streams: sending frames a talker builds itself,
 //! VLAN tag included, and receiving the frames of one AVTP stream whole,
-//! tagged or with the tag already taken off by the interface. Linux only
-//! so far; elsewhere opening fails as unsupported.
+//! tagged or with the tag already taken off by the interface. On Linux
+//! through packet sockets; on macOS through BPF devices, beside the
+//! system's own AVB stack, with no launch times; elsewhere opening fails
+//! as unsupported.
 
 use std::io;
 use std::time::Duration;
@@ -18,7 +20,9 @@ pub struct FrameSender {
 }
 
 impl FrameSender {
-    /// Opens `interface`. On Linux this needs `CAP_NET_RAW`.
+    /// Opens `interface`. On Linux this needs `CAP_NET_RAW`; on macOS, a
+    /// BPF device the user may open (raw-ether's
+    /// [`Blocked::CaptureDevices`](crate::Blocked) where none is).
     pub fn open(interface: &str) -> io::Result<Self> {
         Ok(Self {
             inner: platform::FrameSender::open(interface)?,
@@ -34,7 +38,8 @@ impl FrameSender {
     /// they carry, on the monotonic clock, where the interface's queue
     /// discipline holds frames until then (fq does, fq_codel sends them
     /// at once), and puts them first among the queue's traffic. An error
-    /// leaves the sender as it was.
+    /// leaves the sender as it was. macOS has no such queue: there it is
+    /// unsupported, and a talker paces its frames itself.
     pub fn time_departures(&self) -> io::Result<()> {
         self.inner.time_departures()
     }
@@ -43,7 +48,10 @@ impl FrameSender {
     /// socket's clock: the monotonic clock once
     /// [`FrameSender::time_departures`] has taken, the card's (CLOCK_TAI)
     /// for a sender opened with [`FrameSender::open_for_card`]. A queue
-    /// with no room for it says so as ENOBUFS.
+    /// with no room for it says so as ENOBUFS. On macOS, where nothing
+    /// holds a frame until its time, the call waits until `departure` on
+    /// [`monotonic_now`](crate::clock::monotonic_now)'s clock and sends it
+    /// then.
     pub fn send_at(&self, frame: &[u8], departure: u64) -> io::Result<()> {
         self.inner.send_at(frame, departure)
     }
@@ -851,7 +859,12 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+#[path = "stream/macos.rs"]
+mod platform;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod platform {
     use std::io;
     use std::time::Duration;

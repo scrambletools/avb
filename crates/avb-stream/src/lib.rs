@@ -14,7 +14,7 @@
 //! together picture by picture, each with the moment it is due on gPTP
 //! time, for a player to decode and show (`cvf`), the stream reserved on
 //! the port by a program with no entity of its own (`reservation`, on
-//! Linux).
+//! Linux and macOS, where it can do so beside the system's own AVB stack).
 //!
 //! With `AVB_STREAM_TIMING` naming a file, each talker's thread writes
 //! there a line a second: how late it woke for its frames, how often it
@@ -36,12 +36,12 @@ pub mod media;
 mod meter;
 pub mod realtime;
 pub mod recovered;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod reservation;
 pub mod talker;
 mod timing;
 
-pub use clock::MediaClock;
+pub use clock::{GptpLine, MediaClock};
 pub use listener::{GroupListener, Listener, ListenerConfig, ListenerGroup, ListenerStats};
 pub use recovered::RecoveredClock;
 pub use talker::{

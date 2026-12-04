@@ -42,8 +42,22 @@ impl Receiving {
         sink: SyncSender<Coded>,
         counts: Arc<Counts>,
     ) -> io::Result<Self> {
-        let receiver = FrameReceiver::open(interface, cvf::SUBTYPE, &[destination])?;
         let clock = MediaClock::gptpd(interface);
+        Self::start_with_clock(interface, stream_id, destination, sink, counts, clock)
+    }
+
+    /// As [`start`](Self::start), each picture timed by `clock` instead:
+    /// where no gptpd runs, as on macOS, one an app's own gPTP time feeds
+    /// ([`MediaClock::from_line`]).
+    pub fn start_with_clock(
+        interface: &str,
+        stream_id: u64,
+        destination: MacAddress,
+        sink: SyncSender<Coded>,
+        counts: Arc<Counts>,
+        clock: MediaClock,
+    ) -> io::Result<Self> {
+        let receiver = FrameReceiver::open(interface, cvf::SUBTYPE, &[destination])?;
         let stop = Arc::new(AtomicBool::new(false));
         let mut taking = Taking::new(stream_id, sink, counts, clock);
         let stopping = stop.clone();

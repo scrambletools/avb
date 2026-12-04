@@ -9,6 +9,10 @@
 //! for the time; one nothing read for a while has drifted, and the next
 //! record replaces it at once, as the first does.
 //!
+//! An app that reads gPTP time itself, as from the system's own on a Mac,
+//! gives its line in place of gptpd's record ([`MediaClock::from_line`]),
+//! taken the same way.
+//!
 //! Where gptpd keeps the port's hardware clock near CLOCK_TAI, its record
 //! says so, and a second line gives the card's clock at a gPTP time: the
 //! launch time of a frame due then, for a card that sends frames at their
@@ -130,10 +134,48 @@ fn monotonic_nanos() -> i64 {
     monotonic_now().as_nanos() as i64
 }
 
+/// gPTP time as a line against the monotonic clock
+/// ([`monotonic_now`]), as an app that reads gPTP time itself gives it
+/// ([`MediaClock::from_line`]): at monotonic time `monotonic` gPTP time
+/// was `gptp`, both in nanoseconds, and it runs `rate` times as fast as
+/// the monotonic clock.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GptpLine {
+    pub monotonic: i64,
+    pub gptp: i64,
+    pub rate: f64,
+}
+
+impl GptpLine {
+    /// As gptpd's record of a grandmaster followed, with no card's clock.
+    fn mapping(self) -> Mapping {
+        Mapping {
+            generation: 0,
+            state: State::Following,
+            grandmaster: gptp::ClockIdentity(0),
+            updated: self.monotonic,
+            monotonic: self.monotonic,
+            at_monotonic: i128::from(self.gptp),
+            monotonic_rate: self.rate,
+            local: 0,
+            at_local: 0,
+            local_rate: 1.0,
+            asymmetry_included: false,
+            residual: None,
+            tai: None,
+        }
+    }
+}
+
+/// An app's source of gPTP time ([`MediaClock::from_line`]).
+type LineSource = Box<dyn FnMut() -> Option<GptpLine> + Send>;
+
 /// gPTP time, read through the monotonic clock.
 pub struct MediaClock {
     #[cfg(target_os = "linux")]
     source: Option<Mutex<gptp::time::Reader>>,
+    /// An app's source, in place of gptpd's.
+    app: Option<Mutex<LineSource>>,
     line: Line,
     /// The line is a grandmaster's, not the monotonic clock's, and read
     /// recently enough to judge the next record by.
@@ -182,12 +224,30 @@ impl MediaClock {
         }
     }
 
+    /// gPTP time as an app's `source` gives it, read ten times a second
+    /// while something asks for the time: a line against the monotonic
+    /// clock, or none while it follows no grandmaster, the last line then
+    /// carrying on, unlocked. As with gptpd's records, a line that does not
+    /// carry the last one on is a discontinuity once records in a row
+    /// confirm it. For an app that reads gPTP time itself, as plaa does on
+    /// a Mac from the system's own; there is no card's clock, so frames
+    /// are sent when due.
+    pub fn from_line(source: impl FnMut() -> Option<GptpLine> + Send + 'static) -> Self {
+        let clock = MediaClock {
+            app: Some(Mutex::new(Box::new(source))),
+            ..MediaClock::monotonic()
+        };
+        clock.refresh(true);
+        clock
+    }
+
     /// The monotonic clock alone: streams flow, but their presentation
     /// times mean nothing to other entities.
     pub fn monotonic() -> Self {
         MediaClock {
             #[cfg(target_os = "linux")]
             source: None,
+            app: None,
             line: Line::new(),
             held: AtomicBool::new(false),
             candidate: Mutex::new(None),
@@ -200,30 +260,46 @@ impl MediaClock {
         }
     }
 
-    /// Reads gptpd's mapping again, when it is due or `now` asks, unless
-    /// another thread is reading it.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    /// Reads gptpd's mapping, or the app's line, again, when it is due or
+    /// `now` asks, unless another thread is reading it.
     fn refresh(&self, now: bool) {
-        #[cfg(target_os = "linux")]
-        {
-            let monotonic = monotonic_nanos();
-            let measured = self.measured.load(Ordering::Relaxed);
-            if !now && monotonic.saturating_sub(measured) < REFRESH.as_nanos() as i64 {
-                return;
-            }
-            let Some(source) = &self.source else {
-                return;
-            };
-            let Ok(mut reader) = source.try_lock() else {
-                return;
-            };
-            // Swapped under the reader's lock, the last read's time is the
-            // one before this, not one another thread has just replaced.
-            let last = self.measured.swap(monotonic, Ordering::Relaxed);
-            let mapping = reader.read(monotonic).ok().flatten();
-            self.take(mapping, monotonic.saturating_sub(last));
+        let monotonic = monotonic_nanos();
+        let measured = self.measured.load(Ordering::Relaxed);
+        if !now && monotonic.saturating_sub(measured) < REFRESH.as_nanos() as i64 {
+            return;
         }
+        if let Some(app) = &self.app {
+            let Ok(mut source) = app.try_lock() else {
+                return;
+            };
+            let last = self.measured.swap(monotonic, Ordering::Relaxed);
+            let mapping = (*source)().map(GptpLine::mapping);
+            self.take(mapping, monotonic.saturating_sub(last));
+            return;
+        }
+        self.refresh_gptpd(monotonic);
     }
+
+    /// Reads gptpd's mapping, at monotonic time `monotonic`, unless another
+    /// thread is reading it.
+    #[cfg(target_os = "linux")]
+    fn refresh_gptpd(&self, monotonic: i64) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let Ok(mut reader) = source.try_lock() else {
+            return;
+        };
+        // Swapped under the reader's lock, the last read's time is the one
+        // before this, not one another thread has just replaced.
+        let last = self.measured.swap(monotonic, Ordering::Relaxed);
+        let mapping = reader.read(monotonic).ok().flatten();
+        self.take(mapping, monotonic.saturating_sub(last));
+    }
+
+    /// No gptpd here.
+    #[cfg(not(target_os = "linux"))]
+    fn refresh_gptpd(&self, _monotonic: i64) {}
 
     /// Takes a mapping read `since` nanoseconds after the read before it.
     /// A line nothing read for longer than [`STALE`], as while no stream
@@ -380,6 +456,31 @@ mod tests {
     }
 
     const SECOND: i64 = 1_000_000_000;
+
+    /// An app's line is the time, as gptpd's would be; none from it is no
+    /// grandmaster, the last line carrying on unlocked.
+    #[test]
+    fn an_apps_line_is_the_time() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let following = Arc::new(AtomicBool::new(true));
+        let source = following.clone();
+        let base = 5_000 * SECOND;
+        let clock = MediaClock::from_line(move || {
+            source.load(Ordering::Relaxed).then(|| GptpLine {
+                monotonic: monotonic_nanos(),
+                gptp: base,
+                rate: 1.0,
+            })
+        });
+        assert!(clock.locked());
+        assert_eq!(clock.generation(), 1);
+        assert!((clock.now() - base).abs() < SECOND, "{}", clock.now());
+        following.store(false, Ordering::Relaxed);
+        clock.refresh(true);
+        assert!(!clock.locked());
+        assert!((clock.now() - base).abs() < SECOND);
+    }
 
     #[test]
     fn without_gptpd_the_monotonic_clock_is_the_time() {

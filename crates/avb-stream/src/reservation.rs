@@ -4,18 +4,20 @@
 //! (`avb_mrp::sharing`), declaring the program's listeners and telling it
 //! their talkers, as two participants on one port withdraw each other's
 //! declarations; else with MRP participants of its own, MSRP and MVRP,
-//! while no program runs one.
+//! while no program runs one. Its own participants declare the streams
+//! it talks too, and say who listens to them and the SR classes' domains
+//! the bridge declares.
 //!
 //! The participants' frames, and what a shared one says, come on threads
 //! of their own as [`Input`], into the program's loop, which hands each
 //! back here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::unix::net::UnixStream;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use avb_mrp::msrp::{self, Domain, ListenerState, TalkerDeclaration};
@@ -37,7 +39,10 @@ pub const VLAN: u16 = 2;
 /// that closed, to share the participant again or take its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Input {
-    /// An MSRP or MVRP frame, for the program's own participants.
+    /// An MSRP or MVRP frame, for the program's own participants. Empty
+    /// for participants beside the system's own
+    /// ([`Reservation::own_beside_host`]): frames the system sent, which
+    /// they queued, for the handler to take.
     Msrp(Vec<u8>),
     Mvrp(Vec<u8>),
     /// What the program sharing the port's participant said, and that the
@@ -84,8 +89,32 @@ pub struct OwnParticipants {
     vlans: HashSet<u16>,
     /// The listeners declared, by stream ID.
     listeners: HashSet<u64>,
+    /// The talkers declared, by stream ID: Talker Advertise or Talker
+    /// Failed.
+    talkers: HashMap<u64, u8>,
     /// Ends the sockets' reader threads as these go.
     stop: Arc<AtomicBool>,
+    /// Beside the system's own participants, the frames they sent, MSRP's
+    /// and MVRP's, which the readers queue.
+    host: Option<Arc<HostFrames>>,
+}
+
+/// Frames the system's own participants sent on the port, beside the
+/// program's: MSRP's, then MVRP's.
+#[derive(Default)]
+struct HostFrames {
+    msrp: Mutex<VecDeque<Vec<u8>>>,
+    mvrp: Mutex<VecDeque<Vec<u8>>>,
+}
+
+impl HostFrames {
+    fn take(queue: &Mutex<VecDeque<Vec<u8>>>) -> Vec<Vec<u8>> {
+        queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .drain(..)
+            .collect()
+    }
 }
 
 /// The participant of the program that runs the port's, shared.
@@ -132,7 +161,27 @@ impl Reservation {
         mac: MacAddress,
         sender: &Sender<T>,
     ) -> io::Result<Self> {
-        own(interface, mac, sender)
+        own(interface, mac, sender, None)
+    }
+
+    /// The program's own participants on `interface`, as
+    /// [`own`](Self::own), beside the system's own AVB stack, which keeps
+    /// the port and doesn't hear them, as on macOS
+    /// ([`Participant::sharing_port`]). They never send LeaveAll, which
+    /// would have the bridge take the system's declarations off. The
+    /// frames the system sends, which the sockets see with the port's
+    /// address `mac`, they take as its: its LeaveAll and its Leave of
+    /// what they declare too have them declare again within JoinTime,
+    /// and nothing it declares is registered as a peer's. Where its
+    /// frames may go unseen, `periodic`, such as 200 ms, has them declare
+    /// everything again that often, rather than each second.
+    pub fn own_beside_host<T: From<Input> + Send + 'static>(
+        interface: &str,
+        mac: MacAddress,
+        sender: &Sender<T>,
+        periodic: Option<Duration>,
+    ) -> io::Result<Self> {
+        own(interface, mac, sender, Some(periodic))
     }
 
     /// Whether it is the port's participant, shared.
@@ -232,17 +281,84 @@ impl Reservation {
             .declare(since, msrp::attribute::LISTENER, key, Some(state.number()));
     }
 
+    /// Declares the program's talker of `talker.stream_id` through its own
+    /// participants: its Talker Advertise, or Talker Failed where it says
+    /// why, in place of the stream's declaration before, joining its VLAN.
+    /// Beside the system's participants it is declared again each
+    /// PeriodicTime, and never with a LeaveAll. Take its priority and VLAN
+    /// from the class's domain as the bridge declares it
+    /// ([`registered_domains`](Self::registered_domains),
+    /// [`TalkerDeclaration::in_domain`]). A shared participant takes no
+    /// talkers: this does nothing there.
+    pub fn declare_talker(&mut self, since: Duration, talker: &TalkerDeclaration) {
+        let Self::Own(own) = self else {
+            return;
+        };
+        let vlan = if talker.vlan_id == 0 {
+            VLAN
+        } else {
+            talker.vlan_id
+        };
+        if own.vlans.insert(vlan) {
+            own.mvrp.declare(since, mvrp::VID, mvrp::value(vlan), None);
+        }
+        declare_talker(&mut own.msrp, &mut own.talkers, since, talker);
+    }
+
+    /// Withdraws the program's talker of `stream_id`, its VLAN staying
+    /// joined until [`close`](Self::close).
+    pub fn withdraw_talker(&mut self, since: Duration, stream_id: u64) {
+        if let Self::Own(own) = self {
+            withdraw_talker(&mut own.msrp, &mut own.talkers, since, stream_id);
+        }
+    }
+
+    /// The listeners of `stream_id`, as the bridge declares them to the
+    /// program's own participants: Ready, Ready Failed or Asking Failed,
+    /// or none while no listener is. Send the stream once one is ready
+    /// ([`ListenerState::ready`]). Always none through a shared participant.
+    pub fn listener_of(&self, stream_id: u64) -> Option<ListenerState> {
+        match self {
+            Self::Own(own) => listener_of(&own.msrp, stream_id),
+            Self::Shared(_) => None,
+        }
+    }
+
+    /// The SR classes' domains the bridge declares to the program's own
+    /// participants, each with the priority and VLAN its talkers take
+    /// ([`Domain::registered`]). None through a shared participant.
+    pub fn registered_domains(&self) -> Vec<Domain> {
+        match self {
+            Self::Own(own) => registered_domains(&own.msrp),
+            Self::Shared(_) => Vec::new(),
+        }
+    }
+
     /// Takes an MSRP frame the program's own participant received.
     pub fn handle_msrp(&mut self, since: Duration, bytes: &[u8]) {
         if let Self::Own(own) = self {
-            own.msrp.handle_pdu(since, bytes);
+            if let Some(host) = &own.host {
+                for frame in HostFrames::take(&host.msrp) {
+                    own.msrp.handle_host_pdu(since, &frame);
+                }
+            }
+            if !bytes.is_empty() {
+                own.msrp.handle_pdu(since, bytes);
+            }
         }
     }
 
     /// Takes an MVRP frame the program's own participant received.
     pub fn handle_mvrp(&mut self, since: Duration, bytes: &[u8]) {
         if let Self::Own(own) = self {
-            own.mvrp.handle_pdu(since, bytes);
+            if let Some(host) = &own.host {
+                for frame in HostFrames::take(&host.mvrp) {
+                    own.mvrp.handle_host_pdu(since, &frame);
+                }
+            }
+            if !bytes.is_empty() {
+                own.mvrp.handle_pdu(since, bytes);
+            }
         }
     }
 
@@ -355,7 +471,7 @@ impl Reservation {
 
     /// Withdraws all the program's own participants declared and sends
     /// the Leaves now, rather than within JoinTime, as it stops listening
-    /// or goes. A shared one withdraws the program's listeners as its
+    /// and talking, or goes. A shared one withdraws the program's listeners as its
     /// connection closes.
     pub fn close(&mut self, since: Duration) {
         let Self::Own(own) = self else {
@@ -364,6 +480,10 @@ impl Reservation {
         for stream_id in std::mem::take(&mut own.listeners) {
             own.msrp
                 .withdraw(since, msrp::attribute::LISTENER, &stream_id.to_be_bytes());
+        }
+        for (stream_id, attribute_type) in std::mem::take(&mut own.talkers) {
+            own.msrp
+                .withdraw(since, attribute_type, &stream_id.to_be_bytes());
         }
         for domain in [Domain::CLASS_A, Domain::CLASS_B] {
             own.msrp
@@ -377,22 +497,32 @@ impl Reservation {
     }
 }
 
+/// The program's own participants; `beside`, beside the system's, with
+/// the PeriodicTime it may give.
 fn own<T: From<Input> + Send + 'static>(
     interface: &str,
     mac: MacAddress,
     sender: &Sender<T>,
+    beside: Option<Option<Duration>>,
 ) -> io::Result<Reservation> {
     let msrp_socket = Arc::new(Socket::open(interface, avb_mrp::ETHERTYPE_MSRP)?);
     msrp_socket.join_multicast(avb_mrp::MSRP_DESTINATION)?;
     let mvrp_socket = Arc::new(Socket::open(interface, avb_mrp::ETHERTYPE_MVRP)?);
     mvrp_socket.join_multicast(avb_mrp::MVRP_DESTINATION)?;
     let stop = Arc::new(AtomicBool::new(false));
+    let host = beside.map(|_| Arc::new(HostFrames::default()));
+    // Beside the system's participants, its frames, from the port's own
+    // address, go to their queue.
+    let queue = |pick: fn(&HostFrames) -> &Mutex<VecDeque<Vec<u8>>>| {
+        host.clone().map(|host| Host { mac, host, pick })
+    };
     read_into(
         msrp_socket.clone(),
         stop.clone(),
         sender.clone(),
         "avb-msrp",
         Input::Msrp,
+        queue(|host| &host.msrp),
     )?;
     read_into(
         mvrp_socket.clone(),
@@ -400,23 +530,45 @@ fn own<T: From<Input> + Send + 'static>(
         sender.clone(),
         "avb-mvrp",
         Input::Mvrp,
+        queue(|host| &host.mvrp),
     )?;
     let seed = mac
         .0
         .iter()
         .fold(0u64, |seed, octet| (seed << 8) | u64::from(*octet));
+    // A Join of a stream's Talker Advertise or Talker Failed takes the
+    // other's place, as a bridge may turn a talker failed and back with
+    // Joins alone.
+    let mut msrp_participant =
+        Participant::new(msrp::FORMAT, Duration::ZERO, seed ^ 0x76).with_twins(msrp::twin);
+    let mut mvrp_participant = Participant::new(mvrp::FORMAT, Duration::ZERO, seed ^ 0x5555);
+    if let Some(periodic) = beside {
+        msrp_participant = msrp_participant.sharing_port();
+        mvrp_participant = mvrp_participant.sharing_port();
+        if let Some(periodic) = periodic {
+            msrp_participant = msrp_participant.with_periodic_time(periodic);
+            mvrp_participant = mvrp_participant.with_periodic_time(periodic);
+        }
+    }
     Ok(Reservation::Own(Box::new(OwnParticipants {
         msrp_socket,
         mvrp_socket,
-        // A Join of a stream's Talker Advertise or Talker Failed takes
-        // the other's place, as a bridge may turn a talker failed and
-        // back with Joins alone.
-        msrp: Participant::new(msrp::FORMAT, Duration::ZERO, seed ^ 0x76).with_twins(msrp::twin),
-        mvrp: Participant::new(mvrp::FORMAT, Duration::ZERO, seed ^ 0x5555),
+        msrp: msrp_participant,
+        mvrp: mvrp_participant,
         vlans: HashSet::new(),
         listeners: HashSet::new(),
+        talkers: HashMap::new(),
         stop,
+        host,
     })))
+}
+
+/// Where a reader beside the system's participants puts their frames:
+/// those from `mac`, into the queue `pick` gives.
+struct Host {
+    mac: MacAddress,
+    host: Arc<HostFrames>,
+    pick: fn(&HostFrames) -> &Mutex<VecDeque<Vec<u8>>>,
 }
 
 /// Reads `socket`'s frames into `sender` on a thread named `name` until
@@ -427,6 +579,7 @@ fn read_into<T: From<Input> + Send + 'static>(
     sender: Sender<T>,
     name: &str,
     input: fn(Vec<u8>) -> Input,
+    host: Option<Host>,
 ) -> io::Result<()> {
     std::thread::Builder::new()
         .name(name.into())
@@ -435,7 +588,16 @@ fn read_into<T: From<Input> + Send + 'static>(
             while !stop.load(Ordering::Relaxed) {
                 match socket.receive(&mut buffer, Some(Duration::from_millis(200))) {
                     Ok(Some(received)) => {
-                        let bytes = buffer[..received.length].to_vec();
+                        let mut bytes = buffer[..received.length].to_vec();
+                        // The system's frame is queued, and an empty one
+                        // has the program's loop take it.
+                        if let Some(host) = host.as_ref().filter(|host| received.source == host.mac)
+                        {
+                            (host.pick)(&host.host)
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push_back(std::mem::take(&mut bytes));
+                        }
                         if sender.send(input(bytes).into()).is_err() {
                             return;
                         }
@@ -460,6 +622,58 @@ fn talker(msrp: &Participant, stream_id: u64) -> Option<TalkerDeclaration> {
         .and_then(|(attribute_type, value, _)| {
             msrp::decode_talker(attribute_type, value, avb_mrp::Event::New)
         })
+}
+
+/// Declares `talker` through `msrp`, which declares those of `talkers`:
+/// its Talker Advertise, or Talker Failed where it says why, the stream's
+/// other type withdrawn as this one takes its place.
+fn declare_talker(
+    msrp: &mut Participant,
+    talkers: &mut HashMap<u64, u8>,
+    since: Duration,
+    talker: &TalkerDeclaration,
+) {
+    let attribute_type = if talker.failure.is_some() {
+        msrp::attribute::TALKER_FAILED
+    } else {
+        msrp::attribute::TALKER_ADVERTISE
+    };
+    msrp.declare(since, attribute_type, msrp::talker_value(talker), None);
+    if let Some(before) = talkers.insert(talker.stream_id, attribute_type)
+        && before != attribute_type
+    {
+        msrp.withdraw(since, before, &talker.stream_id.to_be_bytes());
+    }
+}
+
+/// Withdraws the talker of `stream_id` that `msrp` declares, one of
+/// `talkers`.
+fn withdraw_talker(
+    msrp: &mut Participant,
+    talkers: &mut HashMap<u64, u8>,
+    since: Duration,
+    stream_id: u64,
+) {
+    if let Some(attribute_type) = talkers.remove(&stream_id) {
+        msrp.withdraw(since, attribute_type, &stream_id.to_be_bytes());
+    }
+}
+
+/// The listeners `msrp` registered for `stream_id`.
+fn listener_of(msrp: &Participant, stream_id: u64) -> Option<ListenerState> {
+    msrp.registered()
+        .find(|(attribute_type, value, _)| {
+            *attribute_type == msrp::attribute::LISTENER && stream_of(value) == Some(stream_id)
+        })
+        .map(|(_, _, four_packed)| ListenerState::from_number(four_packed.unwrap_or(0)))
+}
+
+/// The SR classes' domains `msrp` registered.
+fn registered_domains(msrp: &Participant) -> Vec<Domain> {
+    msrp.registered()
+        .filter(|(attribute_type, ..)| *attribute_type == msrp::attribute::DOMAIN)
+        .filter_map(|(_, value, _)| Domain::decode(value))
+        .collect()
 }
 
 /// Shares the participant `stream` reaches, its notices read into `sender`
@@ -634,5 +848,71 @@ mod tests {
         }
         assert_eq!(talker(&ours, STREAM), Some(declaration(false)));
         assert_eq!(talker(&ours, 9), None);
+    }
+
+    /// The program's own participant declares its talker, the bridge
+    /// registering it, Advertise then Failed in its place, then none; and
+    /// reads the listener and the domains the bridge declares.
+    #[test]
+    fn an_own_participant_talks_and_hears_its_listeners() {
+        let mut bridge = Participant::new(msrp::FORMAT, Duration::ZERO, 1).with_twins(msrp::twin);
+        let mut ours = Participant::new(msrp::FORMAT, Duration::ZERO, 2).with_twins(msrp::twin);
+        let mut talkers = HashMap::new();
+        let mut since = Duration::ZERO;
+        // 1.5 s of frames each way, past JoinTime and LeaveTime.
+        fn exchange(bridge: &mut Participant, ours: &mut Participant, since: &mut Duration) {
+            fn send(from: &mut Participant, to: &mut Participant, since: Duration) {
+                from.handle_timeout(since);
+                while let Some(pdu) = from.poll_transmit() {
+                    to.handle_pdu(since, &pdu);
+                }
+            }
+            for _ in 0..15 {
+                *since += Duration::from_millis(100);
+                send(bridge, ours, *since);
+                send(ours, bridge, *since);
+            }
+        }
+
+        declare_talker(&mut ours, &mut talkers, since, &declaration(false));
+        let class_a = Domain {
+            priority: 4,
+            vlan_id: 3,
+            ..Domain::CLASS_A
+        };
+        bridge.declare(since, msrp::attribute::DOMAIN, class_a.value(), None);
+        exchange(&mut bridge, &mut ours, &mut since);
+        assert_eq!(talker(&bridge, STREAM), Some(declaration(false)));
+        assert_eq!(listener_of(&ours, STREAM), None);
+        assert_eq!(registered_domains(&ours), [class_a]);
+        assert_eq!(
+            Domain::CLASS_A.registered(registered_domains(&ours)),
+            class_a
+        );
+
+        bridge.declare(
+            since,
+            msrp::attribute::LISTENER,
+            STREAM.to_be_bytes().to_vec(),
+            Some(ListenerState::Ready.number()),
+        );
+        exchange(&mut bridge, &mut ours, &mut since);
+        assert_eq!(listener_of(&ours, STREAM), Some(ListenerState::Ready));
+        assert_eq!(listener_of(&ours, 9), None);
+
+        // Failed in Advertise's place, and Advertise again.
+        declare_talker(&mut ours, &mut talkers, since, &declaration(true));
+        exchange(&mut bridge, &mut ours, &mut since);
+        assert_eq!(talker(&bridge, STREAM), Some(declaration(true)));
+        declare_talker(&mut ours, &mut talkers, since, &declaration(false));
+        exchange(&mut bridge, &mut ours, &mut since);
+        assert_eq!(talker(&bridge, STREAM), Some(declaration(false)));
+
+        withdraw_talker(&mut ours, &mut talkers, since, STREAM);
+        bridge.withdraw(since, msrp::attribute::LISTENER, &STREAM.to_be_bytes());
+        exchange(&mut bridge, &mut ours, &mut since);
+        assert_eq!(talker(&bridge, STREAM), None);
+        assert_eq!(listener_of(&ours, STREAM), None);
+        assert!(talkers.is_empty());
     }
 }

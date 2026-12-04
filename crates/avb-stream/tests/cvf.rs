@@ -253,7 +253,7 @@ fn a_jpeg_missing_a_fragment_is_left_out() {
 
 /// The stored pictures, in Ethernet frames to the stream's address, reach
 /// a player through what the receiving thread runs, counted.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_streams_frames_are_taken_picture_by_picture() {
     use std::sync::Arc;

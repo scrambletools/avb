@@ -222,6 +222,11 @@ pub struct Participant {
     point_to_point: bool,
     /// How long the registrar keeps a withdrawn attribute.
     leave_time: Duration,
+    /// Whether its LeaveAll timer runs: not where it shares its port
+    /// ([`Self::sharing_port`]).
+    sends_leave_all: bool,
+    /// How often every declaration goes again (PeriodicTime).
+    periodic_time: Duration,
 }
 
 impl Participant {
@@ -241,9 +246,37 @@ impl Participant {
             twin: |_| None,
             point_to_point: true,
             leave_time: LEAVE_TIME,
+            sends_leave_all: true,
+            periodic_time: PERIODIC_TIME,
         };
         participant.leave_all_at = now + participant.leave_all_period();
         participant
+    }
+
+    /// Has the participant share its port with another of the same
+    /// application on this computer, which it doesn't run and which
+    /// doesn't hear it: the system's own AVB stack on macOS, beside a
+    /// program that sends and takes raw frames there. It never sends
+    /// LeaveAll, which would have the bridge take the other's declarations
+    /// off unless renewed within LeaveTime, as the other, not hearing it,
+    /// can't know to. Its own declarations go again on a peer's LeaveAll,
+    /// as ever, and on the other's, which the bridge takes as the port's,
+    /// with [`Self::handle_host_pdu`].
+    pub fn sharing_port(mut self) -> Self {
+        self.sends_leave_all = false;
+        self.leave_all_at = Duration::MAX;
+        self
+    }
+
+    /// Has every declaration go again each `periodic_time`, rather than
+    /// each second: where its port's other participant's LeaveAll may go
+    /// unseen ([`Self::sharing_port`]), often enough that a bridge keeps
+    /// them through its LeaveTime, as each 200 ms does against 600 ms or
+    /// more.
+    pub fn with_periodic_time(mut self, periodic_time: Duration) -> Self {
+        self.periodic_at = self.periodic_at.saturating_sub(self.periodic_time) + periodic_time;
+        self.periodic_time = periodic_time;
+        self
     }
 
     /// Has the participant work on shared media, where several peers hear
@@ -368,8 +401,52 @@ impl Participant {
     /// Every registration starts leaving, and what is declared goes out
     /// with the LeaveAll: so first declare all that should stay, as a
     /// peer takes off what no declaration renews within its LeaveTime.
+    ///
+    /// A participant sharing its port ([`Self::sharing_port`]) sends none.
     pub fn leave_all_at(&mut self, at: Duration) {
-        self.leave_all_at = self.leave_all_at.min(at);
+        if self.sends_leave_all {
+            self.leave_all_at = self.leave_all_at.min(at);
+        }
+    }
+
+    /// Handles an MRPDU that the port's other participant on this computer
+    /// sent ([`Self::sharing_port`]), as a program that sees the frames
+    /// the computer sends takes it. Its LeaveAll, which has the bridge
+    /// take every declaration on the port off unless renewed within
+    /// LeaveTime, has this participant's go again within JoinTime; so
+    /// does its Leave of an attribute this one declares too, as VLAN 2.
+    /// What it declares is its own, not a peer's: nothing is registered
+    /// or taken off.
+    pub fn handle_host_pdu(&mut self, now: Duration, pdu: &[u8]) {
+        let decoded = mrpdu::decode(pdu, &self.format);
+        let mut anxious = false;
+        for ((kind, _), attribute) in self.attributes.iter_mut() {
+            if attribute.declared.is_some() && decoded.leave_all.contains(kind) {
+                attribute.applicant = attribute
+                    .applicant
+                    .step(Step::ReceivedLeaveAll, self.point_to_point)
+                    .0;
+                anxious |= attribute.applicant.anxious();
+            }
+        }
+        for received in decoded.values {
+            if !matches!(received.event, Event::Lv) {
+                continue;
+            }
+            let key = self.key(received.attribute_type, &received.value);
+            if let Some(attribute) = self.attributes.get_mut(&key)
+                && attribute.declared.is_some()
+            {
+                attribute.applicant = attribute
+                    .applicant
+                    .step(Step::Received(Event::Lv), self.point_to_point)
+                    .0;
+                anxious |= attribute.applicant.anxious();
+            }
+        }
+        if anxious {
+            self.arm_join(now);
+        }
     }
 
     /// Handles a received MRPDU's payload.
@@ -378,7 +455,7 @@ impl Participant {
         for attribute_type in &decoded.leave_all {
             self.leave_all(now, Some(*attribute_type));
         }
-        if !decoded.leave_all.is_empty() {
+        if !decoded.leave_all.is_empty() && self.sends_leave_all {
             // Another participant's LeaveAll stands for ours too.
             self.leave_all_at = now + self.leave_all_period();
         }
@@ -494,7 +571,7 @@ impl Participant {
             self.join_at = Some(now);
         }
         if now >= self.periodic_at {
-            self.periodic_at = now + PERIODIC_TIME;
+            self.periodic_at = now + self.periodic_time;
             let mut anxious = false;
             for attribute in self.attributes.values_mut() {
                 attribute.applicant = attribute
@@ -1112,5 +1189,112 @@ mod tests {
         // keeps it past then, and is off by 3 s after it.
         assert!(lefts[0] <= ms(1500), "{lefts:?}");
         assert!(lefts[1] > ms(1500) && lefts[1] <= ms(3700), "{lefts:?}");
+    }
+
+    /// Every MRPDU `participant` sends from `from` to `to`, its timers run
+    /// each 10 ms.
+    fn sent_alone(participant: &mut Participant, from: u64, to: u64) -> Vec<mrpdu::Decoded> {
+        let mut sent = Vec::new();
+        for now in (from..=to).step_by(10).map(ms) {
+            participant.handle_timeout(now);
+            while let Some(pdu) = participant.poll_transmit() {
+                sent.push(mrpdu::decode(&pdu, &msrp::FORMAT));
+            }
+        }
+        sent
+    }
+
+    /// Whether `decoded` declares `value`, of a Listener.
+    fn declares(decoded: &mrpdu::Decoded, value: &[u8]) -> bool {
+        decoded.values.iter().any(|sent| {
+            sent.attribute_type == msrp::attribute::LISTENER
+                && sent.value == value
+                && sent.event.declares()
+        })
+    }
+
+    /// A participant beside the system's own on its port sends no
+    /// LeaveAll, on its timer or asked to, however long it runs.
+    #[test]
+    fn a_participant_sharing_its_port_never_sends_leave_all() {
+        let mut ours = Participant::new(msrp::FORMAT, ms(0), 21).sharing_port();
+        let stream = advertise()[..8].to_vec();
+        let ready = Some(ListenerState::Ready.number());
+        ours.declare(ms(0), msrp::attribute::LISTENER, stream.clone(), ready);
+        ours.leave_all_at(ms(100));
+        let total = (LEAVE_ALL_TIME + LEAVE_ALL_SPREAD).as_millis() as u64 * 3;
+        let sent = sent_alone(&mut ours, 0, total);
+        assert!(sent.iter().any(|decoded| declares(decoded, &stream)));
+        assert!(
+            sent.iter().all(|decoded| decoded.leave_all.is_empty()),
+            "a LeaveAll went"
+        );
+    }
+
+    /// The system's own participant's LeaveAll has ours declare again
+    /// within JoinTime, as the bridge takes it for the port's; and what it
+    /// declares itself is not registered as a peer's.
+    #[test]
+    fn the_hosts_leave_all_has_ours_go_again_and_registers_nothing() {
+        let mut ours = Participant::new(msrp::FORMAT, ms(0), 22).sharing_port();
+        let stream = advertise()[..8].to_vec();
+        let ready = Some(ListenerState::Ready.number());
+        ours.declare(ms(0), msrp::attribute::LISTENER, stream.clone(), ready);
+        sent_alone(&mut ours, 0, 500);
+        // The host's LeaveAll, with a Talker Advertise of its own.
+        let mut host = Participant::new(msrp::FORMAT, ms(0), 23);
+        host.declare(ms(0), msrp::attribute::TALKER_ADVERTISE, advertise(), None);
+        host.handle_timeout(LEAVE_ALL_TIME + LEAVE_ALL_SPREAD);
+        let pdu = host.poll_transmit().expect("the host's LeaveAll");
+        assert!(!mrpdu::decode(&pdu, &msrp::FORMAT).leave_all.is_empty());
+        ours.handle_host_pdu(ms(600), &pdu);
+        let again = sent_alone(&mut ours, 600, 800);
+        assert!(again.iter().any(|decoded| declares(decoded, &stream)));
+        assert_eq!(ours.registered().count(), 0);
+        assert_eq!(ours.poll_event(), None);
+    }
+
+    /// The system's own participant's Leave of an attribute ours declares
+    /// too, which the bridge would take off, has ours declare it again.
+    #[test]
+    fn the_hosts_leave_of_what_ours_declares_has_it_go_again() {
+        let stream = advertise()[..8].to_vec();
+        let ready = Some(ListenerState::Ready.number());
+        let mut ours = Participant::new(msrp::FORMAT, ms(0), 24).sharing_port();
+        ours.declare(ms(0), msrp::attribute::LISTENER, stream.clone(), ready);
+        sent_alone(&mut ours, 0, 500);
+        let mut host = Participant::new(msrp::FORMAT, ms(0), 25);
+        host.declare(ms(0), msrp::attribute::LISTENER, stream.clone(), ready);
+        sent_alone(&mut host, 0, 300);
+        host.withdraw(ms(300), msrp::attribute::LISTENER, &stream);
+        host.handle_timeout(ms(500));
+        let pdu = host.poll_transmit().expect("the host's Leave");
+        assert!(
+            mrpdu::decode(&pdu, &msrp::FORMAT)
+                .values
+                .iter()
+                .any(|sent| matches!(sent.event, Event::Lv))
+        );
+        ours.handle_host_pdu(ms(600), &pdu);
+        let again = sent_alone(&mut ours, 600, 800);
+        assert!(again.iter().any(|decoded| declares(decoded, &stream)));
+    }
+
+    /// With a PeriodicTime of 200 ms, a declaration goes again well within
+    /// a bridge's LeaveTime, with no LeaveAll to prompt it.
+    #[test]
+    fn a_shorter_periodic_time_declares_again_that_often() {
+        let stream = advertise()[..8].to_vec();
+        let ready = Some(ListenerState::Ready.number());
+        let mut ours = Participant::new(msrp::FORMAT, ms(0), 26)
+            .sharing_port()
+            .with_periodic_time(ms(200));
+        ours.declare(ms(0), msrp::attribute::LISTENER, stream.clone(), ready);
+        let sent = sent_alone(&mut ours, 0, 3000);
+        let times = sent
+            .iter()
+            .filter(|decoded| declares(decoded, &stream))
+            .count();
+        assert!(times >= 8, "declared {times} times in 3 s");
     }
 }

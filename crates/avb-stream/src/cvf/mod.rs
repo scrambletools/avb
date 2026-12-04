@@ -4,13 +4,13 @@
 //! [`FormatKind::Cvf`] decodes them).
 //!
 //! [`h264`] and [`jpeg`] put pictures back together from the frames'
-//! payloads, and pack them for a talker. On Linux, `receive` takes a
-//! stream's frames from the port, picture by picture, each with the
-//! moment it is due, for a player to decode and show.
+//! payloads, and pack them for a talker. On Linux and macOS, `receive`
+//! takes a stream's frames from the port, picture by picture, each with
+//! the moment it is due, for a player to decode and show.
 
 pub mod h264;
 pub mod jpeg;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod receive;
 
 use std::sync::atomic::{AtomicU64, Ordering};
