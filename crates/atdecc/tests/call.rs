@@ -94,7 +94,10 @@ fn without_calls_it_answers_not_implemented() {
     let message = CallMessage::new(CallMessageType::PROBE, 0);
     let (status, payload) = send(&mut entity, 0, CALLER, &message);
     assert_eq!(CallStatus(status), CallStatus::NOT_IMPLEMENTED);
-    assert_eq!(payload, [0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    let mut echoed = vec![0, 1];
+    echoed.extend_from_slice(&CALL_VERSION.to_be_bytes());
+    echoed.extend_from_slice(&[0; 8]);
+    assert_eq!(payload, echoed);
     assert!(entity.poll_call_event().is_none());
 }
 
@@ -105,7 +108,7 @@ fn a_probe_gets_its_name_and_whether_the_app_is_open() {
     let probe = CallMessage::new(CallMessageType::PROBE, 0);
     let (status, payload) = send(&mut entity, 0, CALLER, &probe);
     assert_eq!(CallStatus(status), CallStatus::SUCCESS);
-    assert_eq!(&payload[..4], &[0, 1, 0, 1]);
+    assert_eq!(&payload[..4], &[0, 1, 0, 2]);
     let answer = ProbeAnswer::decode(&payload[12..]).unwrap();
     assert_eq!(answer.flags, CallFlags::TAKES_CALLS);
     assert_eq!(answer.name, "Desk");

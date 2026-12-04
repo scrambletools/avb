@@ -11,10 +11,12 @@
 //! | 4 | 8 | `call_id`, the caller's for the call; 0 in a Probe |
 //!
 //! then the message's own fields: a Ring command's [`Ring`], a Probe
-//! response's [`ProbeAnswer`]. A response echoes the command's message
-//! and `call_id` with its sender's version. A receiver takes any version
-//! from 1, ignoring fields after those it knows, so later versions only
-//! add fields at the end.
+//! response's [`ProbeAnswer`], and from version 2 a side's
+//! [`CallStreams`] in the caller's response to Ringing and in the
+//! callee's Accept. A response echoes the command's message and
+//! `call_id` with its sender's version. A receiver takes any version from
+//! 1, ignoring fields after those it knows, so later versions only add
+//! fields at the end; a peer of version 1 sends no streams.
 //!
 //! A computer's call entity, the entity that has calls set, answers Probe
 //! and Ring; the apps' controllers send and answer the rest of a call
@@ -25,13 +27,14 @@ use crate::avtp::{read_u16, read_u64};
 use crate::error::{DecodeError, EncodeError};
 use crate::id::EntityId;
 use crate::macros::{code, flags};
+use crate::stream_format::StreamFormat;
 use core::fmt;
 
 /// Scramble Tools' MA-S `8C-1F-64-36-C` with the sub-protocol `0x0CA`.
 pub const CALL_PROTOCOL_ID: [u8; 6] = [0x8c, 0x1f, 0x64, 0x36, 0xc0, 0xca];
 
-/// The version this crate sends.
-pub const CALL_VERSION: u16 = 1;
+/// The version this crate sends: 2, which carries a side's streams.
+pub const CALL_VERSION: u16 = 2;
 
 /// The most octets of UTF-8 a name has.
 pub const NAME_MAX: usize = 64;
@@ -306,6 +309,85 @@ impl<'a> ProbeAnswer<'a> {
     }
 }
 
+/// One of a side's stream outputs in a call: its index among its
+/// entity's STREAM_OUTPUTs, and its current format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallStream {
+    pub output: u16,
+    pub format: StreamFormat,
+}
+
+/// A side's streams for a call, which the other side binds its own
+/// inputs to: in the caller's response to Ringing, and in the callee's
+/// Accept, from version 2.
+///
+/// | Offset | Length | Field |
+/// |--------|--------|-------|
+/// | 0 | 8 | `entity`, the side's entity with the outputs |
+/// | 8 | 2 | the video output, `0xFFFF` for none |
+/// | 10 | 8 | its format, 0 for none |
+/// | 18 | 2 | the sound output, `0xFFFF` for none |
+/// | 20 | 8 | its format, 0 for none |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallStreams {
+    pub entity: EntityId,
+    pub video: Option<CallStream>,
+    pub audio: Option<CallStream>,
+}
+
+impl CallStreams {
+    /// The octets its fields take.
+    pub const LEN: usize = 28;
+    /// The output index that says there is none.
+    const NONE: u16 = 0xffff;
+
+    pub fn decode(data: &[u8]) -> Result<Self, CallError> {
+        if data.len() < Self::LEN {
+            return Err(DecodeError::Truncated {
+                needed: Self::LEN,
+                available: data.len(),
+            }
+            .into());
+        }
+        let stream = |at: usize| {
+            let output = read_u16(data, at);
+            (output != Self::NONE).then(|| CallStream {
+                output,
+                format: StreamFormat(read_u64(data, at + 2)),
+            })
+        };
+        Ok(Self {
+            entity: EntityId(read_u64(data, 0)),
+            video: stream(8),
+            audio: stream(18),
+        })
+    }
+
+    /// Encodes its fields into `out`, giving their length. An output
+    /// numbered `0xFFFF`, which says there is none, can't be sent.
+    pub fn encode(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let Some(out) = out.get_mut(..Self::LEN) else {
+            return Err(EncodeError::BufferTooSmall {
+                needed: Self::LEN,
+                available: out.len(),
+            });
+        };
+        out[..8].copy_from_slice(&self.entity.0.to_be_bytes());
+        for (at, stream) in [(8, self.video), (18, self.audio)] {
+            let (output, format) = match stream {
+                Some(stream) if stream.output == Self::NONE => {
+                    return Err(EncodeError::OutOfRange("output"));
+                }
+                Some(stream) => (stream.output, stream.format.0),
+                None => (Self::NONE, 0),
+            };
+            out[at..at + 2].copy_from_slice(&output.to_be_bytes());
+            out[at + 2..at + 10].copy_from_slice(&format.to_be_bytes());
+        }
+        Ok(Self::LEN)
+    }
+}
+
 /// Whether `name` may be sent as a name: at most [`NAME_MAX`] octets,
 /// with no control characters.
 pub fn check_name(name: &str) -> Result<(), CallError> {
@@ -384,7 +466,7 @@ mod tests {
         assert_eq!(pdu.header.sequence_id, 7);
         assert_eq!(
             &pdu.payload[..COMMON_LEN],
-            &[0, 2, 0, 1, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]
+            &[0, 2, 0, 2, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]
         );
         let decoded = CallMessage::from_pdu(&pdu).unwrap();
         assert_eq!(decoded, message);
@@ -505,5 +587,55 @@ mod tests {
                 available: 3
             })
         );
+    }
+
+    #[test]
+    fn streams_keep_their_fields_and_none_is_0xffff() {
+        let streams = CallStreams {
+            entity: CALLEE,
+            video: Some(CallStream {
+                output: 2,
+                format: StreamFormat(0x0302_0080_0001_f087),
+            }),
+            audio: None,
+        };
+        let mut out = [0; CallStreams::LEN + 4];
+        assert_eq!(streams.encode(&mut out), Ok(CallStreams::LEN));
+        assert_eq!(&out[..8], &CALLEE.0.to_be_bytes());
+        assert_eq!(&out[8..10], &[0, 2]);
+        assert_eq!(&out[18..28], &[0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(CallStreams::decode(&out[..CallStreams::LEN]), Ok(streams));
+        // Accept's fields after a name-less version 2 message: the streams.
+        let mut fields = [0; CallStreams::LEN];
+        streams.encode(&mut fields).unwrap();
+        let message = CallMessage {
+            data: &fields,
+            ..CallMessage::new(CallMessageType::ACCEPT, 9)
+        };
+        let mut frame = [0; 128];
+        let length = encode_command(CALLER, CALLEE, 3, &message, &mut frame).unwrap();
+        let pdu = VendorUniquePdu::decode(&frame[..length]).unwrap();
+        let decoded = CallMessage::from_pdu(&pdu).unwrap();
+        assert_eq!(decoded.version, CALL_VERSION);
+        assert_eq!(CallStreams::decode(decoded.data), Ok(streams));
+        assert!(matches!(
+            CallStreams::decode(&out[..27]),
+            Err(CallError::Decode(DecodeError::Truncated { .. }))
+        ));
+        let none = CallStreams {
+            audio: Some(CallStream {
+                output: 0xffff,
+                format: StreamFormat(0),
+            }),
+            ..streams
+        };
+        assert_eq!(
+            none.encode(&mut out),
+            Err(EncodeError::OutOfRange("output"))
+        );
+        assert!(matches!(
+            streams.encode(&mut out[..27]),
+            Err(EncodeError::BufferTooSmall { .. })
+        ));
     }
 }

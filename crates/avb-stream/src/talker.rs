@@ -158,13 +158,14 @@ pub struct TalkerStats {
     pub launches_missed: u64,
 }
 
-/// A stream's own counters, and its audio's peaks.
+/// A stream's own counters, its audio's peaks, and whether it is muted.
 #[derive(Default)]
 struct StreamCounters {
     frames_sent: AtomicU64,
     frames_late: AtomicU64,
     send_errors: AtomicU64,
     peaks: Peaks,
+    muted: AtomicBool,
 }
 
 /// The group's counters, which its streams share.
@@ -412,6 +413,24 @@ impl TalkerGroup {
             .get(place)
             .map_or([0.0; 2], |counters| counters.peaks.take())
     }
+
+    /// Sends silence in `place`'s stream while `muted`, from its next
+    /// frame on: its source is read and its samples dropped, so the stream
+    /// goes on as it was and its meter shows the silence. It holds for
+    /// the place, whatever stream it has, until set again.
+    pub fn set_muted(&self, place: usize, muted: bool) {
+        if let Some(counters) = self.shared.counters.get(place) {
+            counters.muted.store(muted, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether `place`'s stream sends silence ([`set_muted`](Self::set_muted)).
+    pub fn muted(&self, place: usize) -> bool {
+        self.shared
+            .counters
+            .get(place)
+            .is_some_and(|counters| counters.muted.load(Ordering::Relaxed))
+    }
 }
 
 impl Drop for TalkerGroup {
@@ -454,6 +473,12 @@ impl GroupTalker {
     /// last time this was asked, from 0 to 1.
     pub fn take_peaks(&self) -> [f32; 2] {
         self.group.take_peaks(self.place)
+    }
+
+    /// Sends silence while `muted`, the stream going on as it was (see
+    /// [`TalkerGroup::set_muted`]).
+    pub fn set_muted(&self, muted: bool) {
+        self.group.set_muted(self.place, muted);
     }
 }
 
@@ -535,6 +560,12 @@ impl Talker {
 
     pub fn stats(&self) -> TalkerStats {
         self.group.stats(0)
+    }
+
+    /// Sends silence while `muted`, the stream going on as it was (see
+    /// [`TalkerGroup::set_muted`]).
+    pub fn set_muted(&self, muted: bool) {
+        self.group.set_muted(0, muted);
     }
 
     /// How far ahead of their time frames are handed over, stamped with
@@ -685,7 +716,7 @@ impl Running {
     /// Its next frame's samples, from its input or a program's blocks,
     /// into its frame, the first presented at `presented`; the block, for
     /// a program's.
-    fn build(&mut self, presented: i64, peaks: &Peaks) -> Option<Block> {
+    fn build(&mut self, presented: i64, peaks: &Peaks, muted: bool) -> Option<Block> {
         let (samples, channels) = (self.block_samples(), self.channels);
         let media_reset = self.media_reset.bit;
         let block = self.blocks.as_ref().map(|blocks| {
@@ -705,6 +736,10 @@ impl Running {
             && let Some(input) = &mut self.input
         {
             input.read_as(&mut self.samples, self.channels);
+        }
+        if muted {
+            self.samples.fill(0.0);
+            self.words.fill(0);
         }
         peaks.raise(&self.samples, self.channels);
         let frame = &mut self.frame[ETHERNET_LEN..];
@@ -1025,7 +1060,8 @@ fn run(
             timing.skipped(skipped);
             continue;
         }
-        let block = stream.build(due + transit, &counters.peaks);
+        let muted = counters.muted.load(Ordering::Relaxed);
+        let block = stream.build(due + transit, &counters.peaks, muted);
         // The thread can be held up after the check as well, reading the
         // source or preempted: a frame that would now arrive late is left
         // out, the packetizer having counted past it already.
@@ -1362,7 +1398,7 @@ mod tests {
         let input = Input::open(&source, 2, 48_000).unwrap();
         let mut running = Running::new(MacAddress([0; 6]), stream, media, Some(input), 6);
         let peaks = Peaks::default();
-        let block = running.build(5_000_000, &peaks).unwrap();
+        let block = running.build(5_000_000, &peaks, false).unwrap();
         assert_eq!(
             block,
             Block {
@@ -1386,6 +1422,28 @@ mod tests {
         let received =
             crate::media::read(&running.frame[ETHERNET_LEN..], &media, &mut levels).unwrap();
         assert_eq!(received.timestamp, Some(5_000_000));
+        // Muted, the program's block is taken all the same, and silence
+        // goes out.
+        peaks.take();
+        let muted = running.build(5_125_000, &peaks, true).unwrap();
+        assert_eq!(muted.presented, 5_125_000);
+        assert_eq!(counting.filled.lock().unwrap().len(), 2);
+        let mut silent = Vec::new();
+        assert!(crate::media::read_words(
+            &running.frame[ETHERNET_LEN..],
+            &media,
+            &mut silent
+        ));
+        assert_eq!(silent, [0; 12]);
+        assert_eq!(peaks.take(), [0.0; 2]);
+        running.build(5_250_000, &peaks, false).unwrap();
+        let mut words = Vec::new();
+        assert!(crate::media::read_words(
+            &running.frame[ETHERNET_LEN..],
+            &media,
+            &mut words
+        ));
+        assert_ne!(words, [0; 12], "unmuted again");
 
         // Three frames left out: 18 samples.
         running.next = 6;
