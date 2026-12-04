@@ -6,7 +6,7 @@
 //! value (the stream ID of an MSRP talker or listener, an MVRP VLAN ID);
 //! the rest of the value may change while it stays the same attribute.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -227,6 +227,9 @@ pub struct Participant {
     sends_leave_all: bool,
     /// How often every declaration goes again (PeriodicTime).
     periodic_time: Duration,
+    /// The attributes the port's other participant declares, as its
+    /// frames say ([`Self::handle_host_pdu`]).
+    host_declares: BTreeSet<(u8, Vec<u8>)>,
 }
 
 impl Participant {
@@ -248,6 +251,7 @@ impl Participant {
             leave_time: LEAVE_TIME,
             sends_leave_all: true,
             periodic_time: PERIODIC_TIME,
+            host_declares: BTreeSet::new(),
         };
         participant.leave_all_at = now + participant.leave_all_period();
         participant
@@ -261,7 +265,9 @@ impl Participant {
     /// off unless renewed within LeaveTime, as the other, not hearing it,
     /// can't know to. Its own declarations go again on a peer's LeaveAll,
     /// as ever, and on the other's, which the bridge takes as the port's,
-    /// with [`Self::handle_host_pdu`].
+    /// with [`Self::handle_host_pdu`]; and what the other declares too, it
+    /// withdraws with no Leave, which would have the bridge take that off
+    /// as well.
     pub fn sharing_port(mut self) -> Self {
         self.sends_leave_all = false;
         self.leave_all_at = Duration::MAX;
@@ -382,12 +388,23 @@ impl Participant {
     }
 
     /// Withdraws the attribute `key` names: the leading octets of its
-    /// value, as the format counts them.
+    /// value, as the format counts them. Beside the port's other
+    /// participant ([`Self::sharing_port`]), one that the other declares
+    /// too goes with no Leave: the bridge registers it for the port, and
+    /// keeps it on the other's declaration.
     pub fn withdraw(&mut self, now: Duration, attribute_type: u8, key: &[u8]) {
         let key = self.key(attribute_type, key);
+        let quietly = self.host_declares.contains(&key);
         if let Some(attribute) = self.attributes.get_mut(&key)
             && attribute.declared.is_some()
         {
+            if quietly {
+                // As once its Leave has gone, with none sent.
+                attribute.applicant = Applicant::Vo;
+                attribute.declared = None;
+                attribute.send = None;
+                return;
+            }
             attribute.applicant = attribute.applicant.step(Step::Leave, self.point_to_point).0;
             self.arm_join(now);
         }
@@ -416,7 +433,8 @@ impl Participant {
     /// LeaveTime, has this participant's go again within JoinTime; so
     /// does its Leave of an attribute this one declares too, as VLAN 2.
     /// What it declares is its own, not a peer's: nothing is registered
-    /// or taken off.
+    /// or taken off. This one notes it, though, to withdraw any of it with
+    /// no Leave ([`Self::withdraw`]), until the other's Leave of it.
     pub fn handle_host_pdu(&mut self, now: Duration, pdu: &[u8]) {
         let decoded = mrpdu::decode(pdu, &self.format);
         let mut anxious = false;
@@ -430,10 +448,15 @@ impl Participant {
             }
         }
         for received in decoded.values {
+            let key = self.key(received.attribute_type, &received.value);
+            if received.event.declares() {
+                self.host_declares.insert(key);
+                continue;
+            }
             if !matches!(received.event, Event::Lv) {
                 continue;
             }
-            let key = self.key(received.attribute_type, &received.value);
+            self.host_declares.remove(&key);
             if let Some(attribute) = self.attributes.get_mut(&key)
                 && attribute.declared.is_some()
             {
@@ -1278,6 +1301,63 @@ mod tests {
         ours.handle_host_pdu(ms(600), &pdu);
         let again = sent_alone(&mut ours, 600, 800);
         assert!(again.iter().any(|decoded| declares(decoded, &stream)));
+    }
+
+    /// What the system's own participant declares too, as a class's
+    /// Domain, ours withdraws with no Leave, which would have the bridge
+    /// take it off; its own talker, which only it declares, gets its
+    /// Leave. Once the host's Leave of the Domain is seen, ours sends one
+    /// for it too.
+    #[test]
+    fn ours_leaves_nothing_the_host_declares_too() {
+        let domain = msrp::Domain::CLASS_A.value();
+        let talker = advertise();
+        let leaves = |sent: &[mrpdu::Decoded], kind: u8| {
+            sent.iter()
+                .flat_map(|decoded| &decoded.values)
+                .filter(|sent| sent.attribute_type == kind && matches!(sent.event, Event::Lv))
+                .count()
+        };
+        let mut ours = Participant::new(msrp::FORMAT, ms(0), 27).sharing_port();
+        ours.declare(ms(0), msrp::attribute::DOMAIN, domain.clone(), None);
+        ours.declare(
+            ms(0),
+            msrp::attribute::TALKER_ADVERTISE,
+            talker.clone(),
+            None,
+        );
+        sent_alone(&mut ours, 0, 500);
+        let mut host = Participant::new(msrp::FORMAT, ms(0), 28);
+        host.declare(ms(0), msrp::attribute::DOMAIN, domain.clone(), None);
+        host.handle_timeout(ms(300));
+        while let Some(pdu) = host.poll_transmit() {
+            ours.handle_host_pdu(ms(600), &pdu);
+        }
+
+        ours.withdraw(ms(700), msrp::attribute::DOMAIN, &domain);
+        ours.withdraw(ms(700), msrp::attribute::TALKER_ADVERTISE, &talker);
+        let sent = sent_alone(&mut ours, 700, 3000);
+        assert_eq!(leaves(&sent, msrp::attribute::DOMAIN), 0);
+        assert_eq!(leaves(&sent, msrp::attribute::TALKER_ADVERTISE), 1);
+        assert!(
+            sent.iter()
+                .flat_map(|decoded| &decoded.values)
+                .all(|sent| sent.attribute_type != msrp::attribute::DOMAIN),
+            "the Domain went on"
+        );
+
+        // The host leaves the Domain: ours, declaring it again, leaves it
+        // with a Leave of its own.
+        ours.declare(ms(3000), msrp::attribute::DOMAIN, domain.clone(), None);
+        sent_alone(&mut ours, 3000, 3300);
+        host.withdraw(ms(3300), msrp::attribute::DOMAIN, &domain);
+        host.handle_timeout(ms(3600));
+        while let Some(pdu) = host.poll_transmit() {
+            ours.handle_host_pdu(ms(3600), &pdu);
+        }
+        ours.withdraw(ms(3700), msrp::attribute::DOMAIN, &domain);
+        let sent = sent_alone(&mut ours, 3700, 4500);
+        assert_eq!(leaves(&sent, msrp::attribute::DOMAIN), 1);
     }
 
     /// With a PeriodicTime of 200 ms, a declaration goes again well within

@@ -91,8 +91,9 @@ raw-ether = { path = "../gptp/crates/raw-ether" }
   which keeps the port: a talker paces its frames itself, as macOS has
   no launch times, and a program's own MRP participants
   (`Reservation::own_beside_host`) never send LeaveAll, which would have
-  the bridge drop the system's declarations, and declare again on the
-  system's LeaveAll, which they see go out. gPTP time comes from the app
+  the bridge drop the system's declarations, nor a Leave of what the
+  system declares too, and declare again on the system's LeaveAll,
+  which they see go out. gPTP time comes from the app
   (`MediaClock::from_line`), as from the system's own, and times a video
   stream's pictures through `cvf::receive::Receiving::start_with_clock`.
 - **Windows:** raw Ethernet needs [Npcap](https://npcap.com).
