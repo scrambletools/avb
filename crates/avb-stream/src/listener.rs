@@ -16,7 +16,7 @@ use atdecc::stream_format::StreamFormat;
 use avb_net::MacAddress;
 use avb_net::stream::{FrameReceiver, avtp_payload};
 
-use crate::audio::{Arrived, BlockSink, Output, Presented, Sink};
+use crate::audio::{Arrived, BlockSink, DeviceFault, Output, Presented, Sink};
 use crate::lock::Lock;
 use crate::media::{self, Media};
 use crate::meter::Peaks;
@@ -100,6 +100,8 @@ struct Counters {
     /// `i64::MIN` until chosen.
     delay: AtomicI64,
     playout_error: AtomicI64,
+    /// What stopped the stream's audio device once open.
+    fault: Option<Arc<DeviceFault>>,
 }
 
 impl Default for Counters {
@@ -121,6 +123,7 @@ impl Default for Counters {
             device_underruns: AtomicU64::new(0),
             delay: AtomicI64::new(i64::MIN),
             playout_error: AtomicI64::new(0),
+            fault: None,
         }
     }
 }
@@ -217,6 +220,10 @@ impl ListenerGroup {
             }
             None => None,
         };
+        let fault = opened
+            .as_ref()
+            .and_then(|opened| opened.output.as_ref())
+            .and_then(Output::fault);
         let mut waiting = self.shared.waiting.lock();
         let Some(slot) = waiting.get_mut(place) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no such place"));
@@ -224,7 +231,10 @@ impl ListenerGroup {
         if opened.is_some()
             && let Some(counters) = self.shared.counters.lock().get_mut(place)
         {
-            *counters = Arc::default();
+            *counters = Arc::new(Counters {
+                fault,
+                ..Counters::default()
+            });
         }
         *slot = Some(opened);
         self.shared.changes.fetch_add(1, Ordering::Relaxed);
@@ -277,6 +287,14 @@ impl ListenerGroup {
     pub fn take_peaks(&self, place: usize) -> [f32; 2] {
         self.counters(place).peaks.take()
     }
+
+    /// What stopped the audio device `place`'s stream plays to, after it
+    /// opened, as the device going away: the stream goes on, playing
+    /// nowhere. None while its device plays, or where it plays to none; a
+    /// stream started again starts with none.
+    pub fn audio_error(&self, place: usize) -> Option<String> {
+        self.counters(place).fault.as_ref()?.get()
+    }
 }
 
 impl Drop for ListenerGroup {
@@ -323,6 +341,12 @@ impl GroupListener {
     pub fn take_peaks(&self) -> [f32; 2] {
         self.group.take_peaks(self.place)
     }
+
+    /// What stopped its audio device after it opened (see
+    /// [`ListenerGroup::audio_error`]).
+    pub fn audio_error(&self) -> Option<String> {
+        self.group.audio_error(self.place)
+    }
 }
 
 impl Drop for GroupListener {
@@ -351,6 +375,12 @@ impl Listener {
     /// The loudest sample since the last time this was asked, from 0 to 1.
     pub fn take_peak(&self) -> f32 {
         self.group.take_peak()
+    }
+
+    /// What stopped its audio device after it opened (see
+    /// [`ListenerGroup::audio_error`]).
+    pub fn audio_error(&self) -> Option<String> {
+        self.group.audio_error()
     }
 }
 

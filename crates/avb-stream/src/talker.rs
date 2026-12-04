@@ -37,7 +37,7 @@ use avb_net::clock::{monotonic_now, precise_sleeps};
 use avb_net::stream::FrameSender;
 
 use crate::MediaClock;
-use crate::audio::{Block, BlockSource, Input, Source};
+use crate::audio::{Block, BlockSource, DeviceFault, Input, Source};
 use crate::lock::{Guard, Lock};
 use crate::media::{Media, Packetizer};
 use crate::meter::Peaks;
@@ -158,7 +158,8 @@ pub struct TalkerStats {
     pub launches_missed: u64,
 }
 
-/// A stream's own counters, its audio's peaks, and whether it is muted.
+/// A stream's own counters, its audio's peaks, whether it is muted, and
+/// its audio device's fault.
 #[derive(Default)]
 struct StreamCounters {
     frames_sent: AtomicU64,
@@ -166,6 +167,7 @@ struct StreamCounters {
     send_errors: AtomicU64,
     peaks: Peaks,
     muted: AtomicBool,
+    fault: Lock<Option<Arc<DeviceFault>>>,
 }
 
 /// The group's counters, which its streams share.
@@ -334,6 +336,9 @@ impl TalkerGroup {
         let Some(slot) = streams.get_mut(place) else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "no such place"));
         };
+        if let Some(counters) = self.shared.counters.get(place) {
+            *counters.fault.lock() = input.as_ref().and_then(Input::fault);
+        }
         if let Some(waiting) = self.shared.inputs.lock().get_mut(place) {
             *waiting = input;
         }
@@ -431,6 +436,16 @@ impl TalkerGroup {
             .get(place)
             .is_some_and(|counters| counters.muted.load(Ordering::Relaxed))
     }
+
+    /// What stopped the audio device `place`'s stream reads, after it
+    /// opened, as the device going away: the stream goes on in silence.
+    /// None while its device plays, or where it reads none; a stream
+    /// started again starts with none.
+    pub fn audio_error(&self, place: usize) -> Option<String> {
+        let counters = self.shared.counters.get(place)?;
+        let fault = counters.fault.lock().clone()?;
+        fault.get()
+    }
 }
 
 impl Drop for TalkerGroup {
@@ -473,6 +488,12 @@ impl GroupTalker {
     /// last time this was asked, from 0 to 1.
     pub fn take_peaks(&self) -> [f32; 2] {
         self.group.take_peaks(self.place)
+    }
+
+    /// What stopped its audio device after it opened (see
+    /// [`TalkerGroup::audio_error`]).
+    pub fn audio_error(&self) -> Option<String> {
+        self.group.audio_error(self.place)
     }
 
     /// Sends silence while `muted`, the stream going on as it was (see
@@ -566,6 +587,12 @@ impl Talker {
     /// [`TalkerGroup::set_muted`]).
     pub fn set_muted(&self, muted: bool) {
         self.group.set_muted(0, muted);
+    }
+
+    /// What stopped its audio device after it opened (see
+    /// [`TalkerGroup::audio_error`]).
+    pub fn audio_error(&self) -> Option<String> {
+        self.group.audio_error(0)
     }
 
     /// How far ahead of their time frames are handed over, stamped with

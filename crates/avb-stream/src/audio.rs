@@ -525,6 +525,29 @@ impl Drop for DeviceThread {
     }
 }
 
+/// What stopped a device's stream once it was open, as the device going
+/// away: its stream's error callback says it, the stream's owner asks.
+#[derive(Default)]
+pub(crate) struct DeviceFault(Lock<Option<String>>);
+
+impl DeviceFault {
+    /// Takes `error` where it means the stream stopped. An underrun or a
+    /// route changed, which the stream recovers from, is no fault; the
+    /// first fault stays.
+    fn take(&self, error: &cpal::Error) {
+        if matches!(
+            error.kind(),
+            cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+        ) {
+            self.0.lock().get_or_insert_with(|| error.to_string());
+        }
+    }
+
+    pub(crate) fn get(&self) -> Option<String> {
+        self.0.lock().clone()
+    }
+}
+
 fn device_error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
@@ -645,6 +668,7 @@ fn input_stream<T>(
     channels: usize,
     first: usize,
     buffer: Arc<FrameBuffer>,
+    fault: Arc<DeviceFault>,
 ) -> io::Result<cpal::Stream>
 where
     T: SizedSample,
@@ -668,7 +692,7 @@ where
                 }
                 buffer.device_push(&frames);
             },
-            |_| {},
+            move |error| fault.take(&error),
             None,
         )
         .map_err(device_error)
@@ -680,6 +704,7 @@ fn output_stream<T>(
     channels: usize,
     first: usize,
     buffer: Arc<FrameBuffer>,
+    fault: Arc<DeviceFault>,
 ) -> io::Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
@@ -714,7 +739,7 @@ where
                     }
                 }
             },
-            |_| {},
+            move |error| fault.take(&error),
             None,
         )
         .map_err(device_error)
@@ -744,6 +769,8 @@ enum InputKind {
         taken: Vec<f32>,
         made: Vec<f32>,
         _thread: Option<DeviceThread>,
+        /// Its device's fault, where it opened one.
+        fault: Option<Arc<DeviceFault>>,
     },
 }
 
@@ -770,19 +797,21 @@ impl Input {
                 let filling = buffer.clone();
                 let first = usize::from(*first_channel);
                 let wanted = usize::from(channels);
+                let fault = Arc::new(DeviceFault::default());
+                let faults = fault.clone();
                 let thread = device_thread("audio input".into(), move || {
                     let supported = device.default_input_config().map_err(device_error)?;
                     let mut config = supported.config();
                     config.sample_rate = device_rate;
                     match supported.sample_format() {
                         cpal::SampleFormat::F32 => {
-                            input_stream::<f32>(&device, config, wanted, first, filling)
+                            input_stream::<f32>(&device, config, wanted, first, filling, faults)
                         }
                         cpal::SampleFormat::I16 => {
-                            input_stream::<i16>(&device, config, wanted, first, filling)
+                            input_stream::<i16>(&device, config, wanted, first, filling, faults)
                         }
                         cpal::SampleFormat::I32 => {
-                            input_stream::<i32>(&device, config, wanted, first, filling)
+                            input_stream::<i32>(&device, config, wanted, first, filling, faults)
                         }
                         other => Err(io::Error::new(
                             io::ErrorKind::Unsupported,
@@ -801,6 +830,7 @@ impl Input {
                     taken: Vec::new(),
                     made: Vec::new(),
                     _thread: Some(thread),
+                    fault: Some(fault),
                 }
             }
             Source::Shared(shared) => {
@@ -818,6 +848,7 @@ impl Input {
                     taken: Vec::new(),
                     made: Vec::new(),
                     _thread: None,
+                    fault: None,
                 }
             }
         };
@@ -826,6 +857,15 @@ impl Input {
             channels: usize::from(channels),
             spread: Vec::new(),
         })
+    }
+
+    /// What stopped its device's stream once open, which it shares with
+    /// the stream's callbacks; none where it opened no device.
+    pub(crate) fn fault(&self) -> Option<Arc<DeviceFault>> {
+        match &self.kind {
+            InputKind::Device { fault, .. } => fault.clone(),
+            _ => None,
+        }
     }
 
     /// How far the device's clock runs from the stream's, in parts per
@@ -981,6 +1021,8 @@ pub struct Output {
     /// The buffer's channels: the stream's, or a shared buffer's own.
     width: usize,
     _thread: Option<DeviceThread>,
+    /// Its device's fault, where it opened one.
+    fault: Option<Arc<DeviceFault>>,
     playing: Lock<Playing>,
     /// Input frames a second.
     rate: u32,
@@ -1015,19 +1057,21 @@ impl Output {
                 let draining = buffer.clone();
                 let first = usize::from(*first_channel);
                 let wanted = usize::from(channels);
+                let fault = Arc::new(DeviceFault::default());
+                let faults = fault.clone();
                 let thread = device_thread("audio output".into(), move || {
                     let supported = device.default_output_config().map_err(device_error)?;
                     let mut config = supported.config();
                     config.sample_rate = device_rate;
                     match supported.sample_format() {
                         cpal::SampleFormat::F32 => {
-                            output_stream::<f32>(&device, config, wanted, first, draining)
+                            output_stream::<f32>(&device, config, wanted, first, draining, faults)
                         }
                         cpal::SampleFormat::I16 => {
-                            output_stream::<i16>(&device, config, wanted, first, draining)
+                            output_stream::<i16>(&device, config, wanted, first, draining, faults)
                         }
                         cpal::SampleFormat::I32 => {
-                            output_stream::<i32>(&device, config, wanted, first, draining)
+                            output_stream::<i32>(&device, config, wanted, first, draining, faults)
                         }
                         other => Err(io::Error::new(
                             io::ErrorKind::Unsupported,
@@ -1035,14 +1079,16 @@ impl Output {
                         )),
                     }
                 })?;
-                Ok(Output::new(
+                let mut output = Output::new(
                     Some(buffer),
                     Some(thread),
                     channels,
                     channels,
                     rate,
                     device_rate,
-                ))
+                );
+                output.fault = Some(fault);
+                Ok(output)
             }
         }
     }
@@ -1062,6 +1108,7 @@ impl Output {
             buffer,
             width: usize::from(width).max(1),
             _thread: thread,
+            fault: None,
             playing: Lock::new(Playing {
                 drift: Drift::new(channels, DeviceSide::Pulls, nominal),
                 made: Vec::new(),
@@ -1201,6 +1248,12 @@ impl Output {
         playing.delay.map(|delay| (delay, playing.error))
     }
 
+    /// What stopped its device's stream once open, which it shares with
+    /// the stream's callbacks; none where it opened no device.
+    pub(crate) fn fault(&self) -> Option<Arc<DeviceFault>> {
+        self.fault.clone()
+    }
+
     /// How far the device's clock runs from the stream's, in parts per
     /// million, as the resampler follows it.
     pub fn drift_ppm(&self) -> i32 {
@@ -1226,6 +1279,27 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_device_gone_is_a_fault_and_an_underrun_is_not() {
+        let fault = DeviceFault::default();
+        fault.take(&cpal::Error::new(cpal::ErrorKind::Xrun));
+        fault.take(&cpal::Error::new(cpal::ErrorKind::DeviceChanged));
+        fault.take(&cpal::Error::new(cpal::ErrorKind::RealtimeDenied));
+        assert_eq!(fault.get(), None);
+        fault.take(&cpal::Error::with_message(
+            cpal::ErrorKind::DeviceNotAvailable,
+            "unplugged",
+        ));
+        fault.take(&cpal::Error::new(cpal::ErrorKind::StreamInvalidated));
+        assert_eq!(fault.get().as_deref(), Some("unplugged"));
+
+        // A stream from no device of its own has none to lose.
+        let output = Output::open(&Sink::Discard, 2, 48_000).expect("opened");
+        assert!(output.fault().is_none());
+        let input = Input::open(&Source::Silence, 2, 48_000).expect("opened");
+        assert!(input.fault().is_none());
+    }
 
     #[test]
     fn the_buffer_notes_its_fill_after_each_device_chunk() {
