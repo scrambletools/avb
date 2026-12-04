@@ -7,6 +7,7 @@
 //! time, takes back frames to send and events, and tells it what it knows
 //! of gPTP and stream reservation, which other parts of the program run.
 
+mod call;
 pub mod model;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -36,6 +37,7 @@ use crate::pdu::{self, Pdu};
 use crate::stream_format::StreamFormat;
 use crate::time::Instant;
 
+pub use call::{CallEvent, CallSettings};
 pub use model::{
     CRASH_DUMP_ADDRESS, ClockQuality, EndpointModel, FIRMWARE_ADDRESS, LOGO_ADDRESS,
     MEMORY_SEGMENT, StreamModel, VENDOR_LOGO_ADDRESS,
@@ -283,6 +285,8 @@ pub struct Entity {
     operation_done: Option<Vec<u8>>,
     /// Its firmware image, uploaded as Annex D has it, if it takes one.
     firmware: Option<Firmware>,
+    /// How it takes calls, and the rings it answered.
+    calls: call::Calls,
     outgoing: VecDeque<(MacAddress, Vec<u8>)>,
     events: VecDeque<EntityEvent>,
 }
@@ -346,6 +350,7 @@ impl Entity {
             operation_id: 0,
             operation_done: None,
             firmware: None,
+            calls: call::Calls::default(),
             outgoing: VecDeque::new(),
             events: VecDeque::new(),
         }
@@ -1232,7 +1237,7 @@ impl Entity {
                 if vendor.header.target_entity_id == self.model.entity_id
                     && vendor.header.message_type == AecpMessageType::VENDOR_UNIQUE_COMMAND =>
             {
-                self.handle_vendor_unique(source, &vendor);
+                self.handle_vendor_unique(now, source, &vendor);
             }
             Pdu::Aecp(header, _)
                 if header.target_entity_id == self.model.entity_id
@@ -2527,7 +2532,12 @@ impl Entity {
         Some(answer)
     }
 
-    fn handle_vendor_unique(&mut self, source: MacAddress, command: &VendorUniquePdu<'_>) {
+    fn handle_vendor_unique(
+        &mut self,
+        now: Instant,
+        source: MacAddress,
+        command: &VendorUniquePdu<'_>,
+    ) {
         let mut data = Vec::new();
         let mut status = MvuStatus::NOT_IMPLEMENTED.0;
         if command.protocol_id == STATUS_PROTOCOL_ID && command.payload.len() >= 4 {
@@ -2594,6 +2604,9 @@ impl Entity {
             } else {
                 data.extend_from_slice(&command.payload[2..]);
             }
+        } else if let Some((answer_status, answer)) = self.answer_call(now, source, command) {
+            status = answer_status;
+            data = answer;
         } else {
             data.extend_from_slice(command.payload);
         }
