@@ -18,7 +18,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
@@ -333,6 +333,15 @@ impl FrameBuffer {
     /// The frames held.
     pub fn level(&self) -> usize {
         self.lock().samples.len() / self.channels
+    }
+
+    /// Whether it holds the margin on top of the device's last chunk, as
+    /// it is kept right after one: from there, the margin is left when the
+    /// next comes.
+    fn holds_margin(&self) -> bool {
+        let held = self.lock();
+        let chunk = held.sample.map_or(0, |sample| sample.chunk);
+        held.samples.len() / self.channels >= self.margin + chunk
     }
 }
 
@@ -751,6 +760,10 @@ pub struct Input {
     channels: usize,
     /// Its frames on their way to a stream of other channels.
     spread: Vec<f32>,
+    /// Since when the device it opened has been filling its buffer's
+    /// margin, the stream sending silence meanwhile and taking nothing;
+    /// none once filled, and for any other source.
+    filling: Option<Instant>,
 }
 
 enum InputKind {
@@ -773,6 +786,10 @@ enum InputKind {
         fault: Option<Arc<DeviceFault>>,
     },
 }
+
+/// How long a stream waits for a device it opened to fill the buffer's
+/// margin, sending silence.
+const FILLING_AT_MOST: Duration = Duration::from_secs(1);
 
 impl Input {
     /// Opens `source` for `channels` channels at `rate` hertz.
@@ -856,6 +873,7 @@ impl Input {
             kind,
             channels: usize::from(channels),
             spread: Vec::new(),
+            filling: matches!(source, Source::Device { .. }).then(Instant::now),
         })
     }
 
@@ -889,7 +907,8 @@ impl Input {
         }
     }
 
-    /// Fills `out` with interleaved frames.
+    /// Fills `out` with interleaved frames: silence while a device it
+    /// opened fills its buffer's margin.
     pub fn read(&mut self, out: &mut [f32]) {
         match &mut self.kind {
             InputKind::Silence => out.fill(0.0),
@@ -907,6 +926,21 @@ impl Input {
                 made,
                 ..
             } => {
+                // A device just opened gives its first chunks late: taking
+                // them at once would leave the buffer near empty, running
+                // short whenever one came a little late, while the ratio
+                // built the margin at a drift's pace. The stream starts on
+                // the margin and a chunk instead, as the buffer is kept
+                // after each, silent till then, and nothing it took ran
+                // short. A device giving nothing for longer runs short from
+                // then on, as any would.
+                if let Some(since) = self.filling {
+                    if !buffer.holds_margin() && since.elapsed() < FILLING_AT_MOST {
+                        out.fill(0.0);
+                        return;
+                    }
+                    self.filling = None;
+                }
                 let frames = out.len() / self.channels.max(1);
                 drift.steer(buffer);
                 taken.resize(drift.wanted(frames) * *width, 0.0);
@@ -950,6 +984,8 @@ impl Input {
                 let turned = f64::from(*phase) + f64::from(*step) * frames as f64;
                 *phase = (turned % std::f64::consts::TAU) as f32;
             }
+            // Nothing taken yet while it fills.
+            InputKind::Device { .. } if self.filling.is_some() => {}
             // The device's frames those would have been made from.
             InputKind::Device { buffer, drift, .. } => {
                 buffer.drop_oldest((frames as f64 * drift.ratio()).round() as usize);
@@ -1359,6 +1395,52 @@ mod tests {
             assert!((frame[0] - 0.1).abs() < 1e-3, "{frame:?}");
             assert!((frame[1] - 0.2).abs() < 1e-3, "{frame:?}");
         }
+    }
+
+    /// A stream from a device it opened sends silence, taking nothing and
+    /// running short of nothing, until the device has filled the buffer's
+    /// margin on top of its last chunk; then the device's samples, short of
+    /// none with the margin held.
+    #[test]
+    fn a_device_stream_starts_on_a_full_margin() {
+        let buffer = Arc::new(FrameBuffer::new(2, 480));
+        let mut input = Input {
+            kind: InputKind::Device {
+                buffer: buffer.clone(),
+                width: 2,
+                drift: Drift::new(2, DeviceSide::Pushes, 1.0),
+                taken: Vec::new(),
+                made: Vec::new(),
+                _thread: None,
+                fault: None,
+            },
+            channels: 2,
+            spread: Vec::new(),
+            filling: Some(Instant::now()),
+        };
+        // Class B's 12 frames a read.
+        let mut out = vec![9.0; 12 * 2];
+        input.read(&mut out);
+        assert_eq!(out, [0.0; 24]);
+        // Two chunks of 256: the margin of 480, but not on top of a chunk.
+        for _ in 0..2 {
+            buffer.device_push(&[0.5; 256 * 2]);
+            input.read(&mut out);
+            input.skip(12);
+            assert_eq!(out, [0.0; 24]);
+        }
+        assert_eq!(buffer.level(), 512);
+        buffer.device_push(&[0.5; 256 * 2]);
+        // 60 reads of 12 frames: the 768 held, taken down to a few frames.
+        for _ in 0..60 {
+            input.read(&mut out);
+            assert!(
+                out.iter().all(|sample| (sample - 0.5).abs() < 1e-3),
+                "{out:?}"
+            );
+        }
+        assert_eq!(input.counts(), (0, 0));
+        assert!(buffer.level() < 768);
     }
 
     /// A stream of two channels fills the first two of a shared buffer of
