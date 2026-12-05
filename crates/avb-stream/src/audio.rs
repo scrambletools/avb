@@ -41,6 +41,14 @@ pub enum Source {
         name: Option<String>,
         first_channel: u16,
     },
+    /// An audio input carrying speech, as a call's, by name or the default
+    /// one: as a [`Source::Device`], but held as short as it bears, the
+    /// device asked for chunks of 5 ms and 5 ms kept beyond them, about
+    /// 10 ms sooner than a device's chunks and margin otherwise.
+    Voice {
+        name: Option<String>,
+        first_channel: u16,
+    },
     /// A buffer another part of the program fills as a device would, such
     /// as a virtual audio device apps play into.
     Shared(SharedBuffer),
@@ -671,6 +679,32 @@ fn device_thread(
     })
 }
 
+/// Takes `channels` channels from `first` on out of a device's interleaved
+/// `data` into `frames`: a mono microphone's one channel in every channel,
+/// as PipeWire spreads it; past a device's channels otherwise, silence.
+fn take_channels<T>(
+    data: &[T],
+    device_channels: usize,
+    first: usize,
+    channels: usize,
+    frames: &mut Vec<f32>,
+) where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let mono = device_channels == 1 && first == 0;
+    for frame in data.chunks_exact(device_channels) {
+        for channel in 0..channels {
+            let from = if mono { first } else { first + channel };
+            frames.push(
+                frame
+                    .get(from)
+                    .map_or(0.0, |sample| sample.to_sample::<f32>()),
+            );
+        }
+    }
+}
+
 fn input_stream<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -690,15 +724,7 @@ where
             config,
             move |data: &[T], _: &cpal::InputCallbackInfo| {
                 frames.clear();
-                for frame in data.chunks_exact(device_channels) {
-                    for channel in 0..channels {
-                        frames.push(
-                            frame
-                                .get(first + channel)
-                                .map_or(0.0, |sample| sample.to_sample::<f32>()),
-                        );
-                    }
-                }
+                take_channels(data, device_channels, first, channels, &mut frames);
                 buffer.device_push(&frames);
             },
             move |error| fault.take(&error),
@@ -787,6 +813,10 @@ enum InputKind {
     },
 }
 
+/// A voice's chunks asked of its device and its margin beyond them, each
+/// this share of a second: 5 ms.
+const VOICE_SHARE: usize = 200;
+
 /// How long a stream waits for a device it opened to fill the buffer's
 /// margin, sending silence.
 const FILLING_AT_MOST: Duration = Duration::from_secs(1);
@@ -805,11 +835,16 @@ impl Input {
             Source::Device {
                 name,
                 first_channel,
+            }
+            | Source::Voice {
+                name,
+                first_channel,
             } => {
+                let voice = matches!(source, Source::Voice { .. });
                 let device = find_device(name.as_deref(), true)?;
                 let device_rate = device_rate(&device, true, rate)?;
-                // 10 ms kept beyond the device's chunks.
-                let margin = device_rate as usize / 100;
+                // 10 ms kept beyond the device's chunks, 5 ms for a voice.
+                let margin = device_rate as usize / if voice { VOICE_SHARE } else { 100 };
                 let buffer = Arc::new(FrameBuffer::new(channels, margin));
                 let filling = buffer.clone();
                 let first = usize::from(*first_channel);
@@ -820,21 +855,42 @@ impl Input {
                     let supported = device.default_input_config().map_err(device_error)?;
                     let mut config = supported.config();
                     config.sample_rate = device_rate;
-                    match supported.sample_format() {
-                        cpal::SampleFormat::F32 => {
-                            input_stream::<f32>(&device, config, wanted, first, filling, faults)
-                        }
-                        cpal::SampleFormat::I16 => {
-                            input_stream::<i16>(&device, config, wanted, first, filling, faults)
-                        }
-                        cpal::SampleFormat::I32 => {
-                            input_stream::<i32>(&device, config, wanted, first, filling, faults)
-                        }
-                        other => Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            format!("samples in {other}"),
-                        )),
+                    // A voice's chunks of 5 ms, within what the device
+                    // takes; its own if it says nothing of them.
+                    if voice
+                        && let cpal::SupportedBufferSize::Range { min, max } =
+                            *supported.buffer_size()
+                    {
+                        let chunk = device_rate / VOICE_SHARE as u32;
+                        config.buffer_size = cpal::BufferSize::Fixed(chunk.clamp(min, max));
                     }
+                    let open = |config: cpal::StreamConfig| {
+                        let (filling, faults) = (filling.clone(), faults.clone());
+                        match supported.sample_format() {
+                            cpal::SampleFormat::F32 => {
+                                input_stream::<f32>(&device, config, wanted, first, filling, faults)
+                            }
+                            cpal::SampleFormat::I16 => {
+                                input_stream::<i16>(&device, config, wanted, first, filling, faults)
+                            }
+                            cpal::SampleFormat::I32 => {
+                                input_stream::<i32>(&device, config, wanted, first, filling, faults)
+                            }
+                            other => Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                format!("samples in {other}"),
+                            )),
+                        }
+                    };
+                    // A device that will not take the chunks asked for
+                    // gives its own.
+                    open(config).or_else(|error| match config.buffer_size {
+                        cpal::BufferSize::Fixed(_) => open(cpal::StreamConfig {
+                            buffer_size: cpal::BufferSize::Default,
+                            ..config
+                        }),
+                        cpal::BufferSize::Default => Err(error),
+                    })
                 })?;
                 InputKind::Device {
                     buffer,
@@ -873,7 +929,8 @@ impl Input {
             kind,
             channels: usize::from(channels),
             spread: Vec::new(),
-            filling: matches!(source, Source::Device { .. }).then(Instant::now),
+            filling: matches!(source, Source::Device { .. } | Source::Voice { .. })
+                .then(Instant::now),
         })
     }
 
@@ -1395,6 +1452,22 @@ mod tests {
             assert!((frame[0] - 0.1).abs() < 1e-3, "{frame:?}");
             assert!((frame[1] - 0.2).abs() < 1e-3, "{frame:?}");
         }
+    }
+
+    /// A mono microphone fills every channel of a stream, as PipeWire
+    /// spreads it; a device with more channels gives its own, and silence
+    /// past them.
+    #[test]
+    fn a_mono_device_fills_every_channel() {
+        let mut frames = Vec::new();
+        take_channels(&[0.25f32, -0.5], 1, 0, 2, &mut frames);
+        assert_eq!(frames, [0.25, 0.25, -0.5, -0.5]);
+        frames.clear();
+        take_channels(&[0.1f32, 0.2, 0.3, 0.4], 2, 1, 2, &mut frames);
+        assert_eq!(frames, [0.2, 0.0, 0.4, 0.0]);
+        frames.clear();
+        take_channels(&[0.1f32, 0.2, 0.3, 0.4, 0.5, 0.6], 3, 1, 3, &mut frames);
+        assert_eq!(frames, [0.2, 0.3, 0.0, 0.5, 0.6, 0.0]);
     }
 
     /// A stream from a device it opened sends silence, taking nothing and
