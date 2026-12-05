@@ -228,6 +228,9 @@ pub struct DeviceSample {
     /// When the oldest frame held plays, in monotonic nanoseconds, where
     /// the device says.
     pub plays_at: Option<i64>,
+    /// When the newest frame held was captured, in monotonic nanoseconds,
+    /// where the device says.
+    pub captured: Option<i64>,
 }
 
 impl FrameBuffer {
@@ -309,9 +312,15 @@ impl FrameBuffer {
 
     /// The device's side: adds one chunk, and notes the fill after it.
     pub fn device_push(&self, samples: &[f32]) {
+        self.device_push_captured(samples, None);
+    }
+
+    /// The device's side: adds one chunk, and notes the fill after it
+    /// and, where the device says, when its last frame was captured.
+    pub fn device_push_captured(&self, samples: &[f32], captured: Option<i64>) {
         let mut held = self.lock();
         self.push_into(&mut held, samples);
-        self.note(&mut held, samples.len(), None);
+        self.note(&mut held, samples.len(), None, captured);
     }
 
     /// The device's side: takes one chunk, and notes the fill after it
@@ -319,10 +328,10 @@ impl FrameBuffer {
     pub fn device_pull(&self, out: &mut [f32], plays_at: Option<i64>) {
         let mut held = self.lock();
         self.pull_from(&mut held, out);
-        self.note(&mut held, out.len(), plays_at);
+        self.note(&mut held, out.len(), plays_at, None);
     }
 
-    fn note(&self, held: &mut Held, samples: usize, plays_at: Option<i64>) {
+    fn note(&self, held: &mut Held, samples: usize, plays_at: Option<i64>, captured: Option<i64>) {
         let chunks = held.sample.map_or(1, |sample| sample.chunks + 1);
         held.sample = Some(DeviceSample {
             chunks,
@@ -330,6 +339,7 @@ impl FrameBuffer {
             chunk: samples / self.channels,
             pushed: held.pushed,
             plays_at,
+            captured,
         });
     }
 
@@ -718,14 +728,21 @@ where
     f32: FromSample<T>,
 {
     let device_channels = usize::from(config.channels).max(1);
+    let rate = i64::from(config.sample_rate.max(1));
     let mut frames = Vec::new();
     device
         .build_input_stream(
             config,
-            move |data: &[T], _: &cpal::InputCallbackInfo| {
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
                 frames.clear();
                 take_channels(data, device_channels, first, channels, &mut frames);
-                buffer.device_push(&frames);
+                // Its first frame was captured as long before the callback
+                // as the device says, its last a chunk after that.
+                let stamp = info.timestamp();
+                let before = stamp.callback.duration_since(stamp.capture).as_nanos() as i64;
+                let chunk = (data.len() / device_channels) as i64 * 1_000_000_000 / rate;
+                let captured = avb_net::clock::monotonic_now().as_nanos() as i64 - before + chunk;
+                buffer.device_push_captured(&frames, Some(captured));
             },
             move |error| fault.take(&error),
             None,
@@ -790,7 +807,26 @@ pub struct Input {
     /// margin, the stream sending silence meanwhile and taking nothing;
     /// none once filled, and for any other source.
     filling: Option<Instant>,
+    /// How long the samples of a device it opened wait from capture.
+    lag: Option<LagWatch>,
+    /// It reads a voice.
+    voice: bool,
 }
+
+/// How long a device's samples wait from their capture until read,
+/// averaged over its first reads once it has filled.
+#[derive(Debug)]
+struct LagWatch {
+    /// The device's frames a second.
+    rate: u32,
+    sum: i64,
+    seen: u32,
+    lag: Option<i64>,
+}
+
+/// The reads a device's wait from capture is averaged over before the
+/// input says it: half a second of class B's.
+const LAG_READS: u32 = 2_000;
 
 enum InputKind {
     Silence,
@@ -824,6 +860,9 @@ const FILLING_AT_MOST: Duration = Duration::from_secs(1);
 impl Input {
     /// Opens `source` for `channels` channels at `rate` hertz.
     pub fn open(source: &Source, channels: u16, rate: u32) -> io::Result<Self> {
+        // The rate of a device it opens, which says how long its samples
+        // wait.
+        let mut opened_rate = None;
         let kind = match source {
             // The talker takes a program's blocks itself.
             Source::Silence | Source::Blocks(_) => InputKind::Silence,
@@ -843,6 +882,7 @@ impl Input {
                 let voice = matches!(source, Source::Voice { .. });
                 let device = find_device(name.as_deref(), true)?;
                 let device_rate = device_rate(&device, true, rate)?;
+                opened_rate = Some(device_rate);
                 // 10 ms kept beyond the device's chunks, 5 ms for a voice.
                 let margin = device_rate as usize / if voice { VOICE_SHARE } else { 100 };
                 let buffer = Arc::new(FrameBuffer::new(channels, margin));
@@ -931,6 +971,13 @@ impl Input {
             spread: Vec::new(),
             filling: matches!(source, Source::Device { .. } | Source::Voice { .. })
                 .then(Instant::now),
+            lag: opened_rate.map(|rate| LagWatch {
+                rate,
+                sum: 0,
+                seen: 0,
+                lag: None,
+            }),
+            voice: matches!(source, Source::Voice { .. }),
         })
     }
 
@@ -1012,8 +1059,37 @@ impl Input {
                     // A buffer of other channels than the stream's.
                     respread(made, *width, out, self.channels);
                 }
+                // The next frame read was captured as long before its
+                // device's last as the frames held span.
+                if let Some(watch) = &mut self.lag
+                    && watch.lag.is_none()
+                    && let Some(captured) =
+                        buffer.device_sample().and_then(|sample| sample.captured)
+                {
+                    let held = buffer.level() as i64 * 1_000_000_000 / i64::from(watch.rate.max(1));
+                    let now = avb_net::clock::monotonic_now().as_nanos() as i64;
+                    watch.sum += now - captured + held;
+                    watch.seen += 1;
+                    if watch.seen >= LAG_READS {
+                        watch.lag = Some(watch.sum / i64::from(watch.seen));
+                    }
+                }
             }
         }
+    }
+
+    /// How long the samples of a device it opened wait from their capture
+    /// until read, once it has read enough of them to say: none for
+    /// another source, or a device that says nothing of its capture.
+    pub fn capture_lag(&self) -> Option<Duration> {
+        let lag = self.lag.as_ref()?.lag?;
+        Some(Duration::from_nanos(lag.max(0) as u64))
+    }
+
+    /// Whether it reads a voice ([`Source::Voice`]), whose stream is
+    /// stamped back toward when its samples were captured.
+    pub fn is_voice(&self) -> bool {
+        self.voice
     }
 
     /// Fills `out` with interleaved frames of `channels`, as a stream of
@@ -1106,6 +1182,10 @@ struct Playing {
     choosing: Option<(i64, f64, u32)>,
     /// The device's underruns when the delay was last set.
     underruns: u64,
+    /// The delay it chose itself, the earliest safe and later for each
+    /// underrun, and the least a program asked for: it plays at the later.
+    chosen: Option<i64>,
+    least: i64,
 }
 
 /// The stream's samples to their sink.
@@ -1213,6 +1293,8 @@ impl Output {
                 error: 0,
                 choosing: None,
                 underruns: 0,
+                chosen: None,
+                least: 0,
             }),
             rate: rate.max(1),
             peak: AtomicU32::new(0),
@@ -1295,7 +1377,9 @@ impl Output {
             if plays_at - *since >= CHOOSING {
                 let earliest = (*sum / f64::from(*seen)).max(0.0) as i64;
                 let steps = (earliest + DELAY_STEP - 1) / DELAY_STEP;
-                let delay = (steps * DELAY_STEP).min(MOST_DELAY);
+                let chosen = (steps * DELAY_STEP).min(MOST_DELAY);
+                playing.chosen = Some(chosen);
+                let delay = chosen.max(playing.least);
                 self.set_delay(playing, buffer, delay, (late - delay as f64) / frame);
             }
             return;
@@ -1303,6 +1387,7 @@ impl Output {
         let underruns = buffer.underruns.load(Ordering::Relaxed);
         if underruns > playing.underruns && delay < MOST_DELAY {
             let later = delay + DELAY_STEP;
+            playing.chosen = Some(later);
             self.set_delay(playing, buffer, later, (late - later as f64) / frame);
             return;
         }
@@ -1329,6 +1414,33 @@ impl Output {
             buffer.push(&vec![0.0; frames * playing.drift.channels]);
             if let Some((anchor, _)) = &mut playing.anchor {
                 *anchor += frames as u64;
+            }
+        }
+    }
+
+    /// Plays each sample at least `least` after its presentation time,
+    /// later than it would choose itself where that is sooner: at once,
+    /// waiting on silence or going on past frames held, where it has
+    /// chosen already; else once it has, about two seconds in. Zero leaves
+    /// it to its own choice again.
+    pub fn set_least_delay(&self, least: Duration) {
+        let least = (least.as_nanos() as i64).min(MOST_DELAY);
+        let Some(buffer) = &self.buffer else {
+            return;
+        };
+        let mut playing = self.lock();
+        let playing = &mut *playing;
+        if playing.least == least {
+            return;
+        }
+        playing.least = least;
+        if let (Some(delay), Some(chosen)) = (playing.delay, playing.chosen) {
+            let wanted = chosen.max(least);
+            if wanted != delay {
+                // From what it plays now, `delay` and the last error on.
+                let frame = playing.drift.ratio() * 1e9 / f64::from(self.rate);
+                let excess = (delay + playing.error - wanted) as f64 / frame;
+                self.set_delay(playing, buffer, wanted, excess);
             }
         }
     }
@@ -1408,6 +1520,7 @@ mod tests {
                 chunk: 4,
                 pushed: 4,
                 plays_at: None,
+                captured: None,
             })
         );
         let mut out = [9.0; 6];
@@ -1490,6 +1603,8 @@ mod tests {
             channels: 2,
             spread: Vec::new(),
             filling: Some(Instant::now()),
+            lag: None,
+            voice: false,
         };
         // Class B's 12 frames a read.
         let mut out = vec![9.0; 12 * 2];
@@ -1514,6 +1629,50 @@ mod tests {
         }
         assert_eq!(input.counts(), (0, 0));
         assert!(buffer.level() < 768);
+    }
+
+    /// A device's samples wait from their capture as long as the device
+    /// says they took to come, and the frames held before them: the input
+    /// says so once it has read enough of them, and not before.
+    #[test]
+    fn a_device_says_how_long_its_samples_wait() {
+        let buffer = Arc::new(FrameBuffer::new(2, 240));
+        let mut input = Input {
+            kind: InputKind::Device {
+                buffer: buffer.clone(),
+                width: 2,
+                drift: Drift::new(2, DeviceSide::Pushes, 1.0),
+                taken: Vec::new(),
+                made: Vec::new(),
+                _thread: None,
+                fault: None,
+            },
+            channels: 2,
+            spread: Vec::new(),
+            filling: None,
+            lag: Some(LagWatch {
+                rate: 48_000,
+                sum: 0,
+                seen: 0,
+                lag: None,
+            }),
+            voice: true,
+        };
+        // Each chunk's last frame came 3 ms before it was pushed, the
+        // buffer kept between 240 and 480 frames: 5 to 10 ms more.
+        let chunk = vec![0.25; 240 * 2];
+        let mut out = vec![0.0; 12 * 2];
+        for read in 0..LAG_READS {
+            if buffer.level() < 240 {
+                let now = avb_net::clock::monotonic_now().as_nanos() as i64;
+                buffer.device_push_captured(&chunk, Some(now - 3_000_000));
+            }
+            assert_eq!(input.capture_lag(), None, "after {read} reads");
+            input.read(&mut out);
+        }
+        let lag = input.capture_lag().expect("measured").as_nanos();
+        assert!((8_000_000..13_500_000).contains(&lag), "{lag}");
+        assert!(input.is_voice());
     }
 
     /// A stream of two channels fills the first two of a shared buffer of
@@ -1719,10 +1878,17 @@ mod tests {
 
     /// A listener's output to a device 50 ppm slow that plays each chunk
     /// of `chunk` frames `latency` after its callback, for frames arriving
-    /// `ahead` before their presentation time, for a simulated minute: the
-    /// delay it chooses, and the most any sample in the last 20 s played
-    /// away from that delay after its presentation time, in seconds.
-    fn play_out(chunk: usize, latency: f64, ahead: f64) -> (i64, f64, u64) {
+    /// `ahead` before their presentation time, for a simulated minute,
+    /// asked at each of `least`'s seconds to play its delay after
+    /// presentation at least: the delay it chooses, and the most any sample
+    /// in the last 20 s played away from that delay after its presentation
+    /// time, in seconds.
+    fn play_out(
+        chunk: usize,
+        latency: f64,
+        ahead: f64,
+        least: &[(u64, Duration)],
+    ) -> (i64, f64, u64) {
         let rate = 48_000.0;
         let device_rate = rate * (1.0 - 50e-6);
         let buffer = Arc::new(FrameBuffer::new(1, 480));
@@ -1752,6 +1918,11 @@ mod tests {
             if packet == 8000 * 10 {
                 underruns = buffer.underruns.load(Ordering::Relaxed);
             }
+            for (at, delay) in least {
+                if packet == 8000 * at {
+                    output.set_least_delay(*delay);
+                }
+            }
             let first = arrives + ahead;
             let samples: Vec<f32> = (0..6)
                 .map(|index| tone(first + index as f64 / rate))
@@ -1773,7 +1944,7 @@ mod tests {
     /// the margin less the 1.7 ms.
     #[test]
     fn a_slow_device_plays_a_fixed_delay_after_presentation() {
-        let (delay, most, underruns) = play_out(1024, 0.025, 0.0017);
+        let (delay, most, underruns) = play_out(1024, 0.025, 0.0017, &[]);
         assert_eq!(delay, 55_000_000);
         assert!(most < 0.000_2, "{most}");
         assert_eq!(underruns, 0);
@@ -1783,10 +1954,30 @@ mod tests {
     /// frames: each plays at its presentation time.
     #[test]
     fn early_frames_play_at_presentation_time() {
-        let (delay, most, underruns) = play_out(256, 0.005, 0.1);
+        let (delay, most, underruns) = play_out(256, 0.005, 0.1, &[]);
         assert_eq!(delay, 0);
         assert!(most < 0.000_2, "{most}");
         assert_eq!(underruns, 0);
+    }
+
+    /// Asked for at least 40 ms, before it chooses or after, the output
+    /// plays each sample that long after its presentation time; asked for
+    /// less than it would choose itself, its own choice.
+    #[test]
+    fn a_least_delay_holds_the_samples_back() {
+        let least = Duration::from_millis(40);
+        for asked in [0, 5] {
+            let (delay, most, underruns) = play_out(256, 0.005, 0.1, &[(asked, least)]);
+            assert_eq!(delay, 40_000_000, "asked at {asked} s");
+            assert!(most < 0.000_2, "{most}");
+            assert_eq!(underruns, 0);
+        }
+        let (delay, ..) = play_out(1024, 0.025, 0.0017, &[(5, Duration::from_millis(10))]);
+        assert_eq!(delay, 55_000_000);
+        // Cleared, it plays at its own choice again.
+        let (delay, most, _) = play_out(256, 0.005, 0.1, &[(5, least), (15, Duration::ZERO)]);
+        assert_eq!(delay, 0);
+        assert!(most < 0.000_2, "{most}");
     }
 
     #[test]

@@ -100,6 +100,9 @@ struct Counters {
     /// `i64::MIN` until chosen.
     delay: AtomicI64,
     playout_error: AtomicI64,
+    /// The least delay a program asked its sink for, in nanoseconds,
+    /// which the next stream in the place keeps.
+    least_delay: AtomicI64,
     /// What stopped the stream's audio device once open.
     fault: Option<Arc<DeviceFault>>,
 }
@@ -123,6 +126,7 @@ impl Default for Counters {
             device_underruns: AtomicU64::new(0),
             delay: AtomicI64::new(i64::MIN),
             playout_error: AtomicI64::new(0),
+            least_delay: AtomicI64::new(0),
             fault: None,
         }
     }
@@ -231,8 +235,10 @@ impl ListenerGroup {
         if opened.is_some()
             && let Some(counters) = self.shared.counters.lock().get_mut(place)
         {
+            let least = counters.least_delay.load(Ordering::Relaxed);
             *counters = Arc::new(Counters {
                 fault,
+                least_delay: AtomicI64::new(least),
                 ..Counters::default()
             });
         }
@@ -295,6 +301,21 @@ impl ListenerGroup {
     pub fn audio_error(&self, place: usize) -> Option<String> {
         self.counters(place).fault.as_ref()?.get()
     }
+
+    /// Plays `place`'s samples at least `least` after their presentation
+    /// times, as [`ListenerStats::playout`] counts: later than its sink
+    /// would choose itself where that is sooner, as for keeping sound with
+    /// pictures. It takes effect with the next frames, and holds for the
+    /// place, whatever stream it takes, until set again; zero leaves the
+    /// sink to its own choice.
+    pub fn set_least_delay(&self, place: usize, least: Duration) {
+        if let Some(counters) = self.shared.counters.lock().get(place) {
+            counters.least_delay.store(
+                least.as_nanos().min(i64::MAX as u128) as i64,
+                Ordering::Relaxed,
+            );
+        }
+    }
 }
 
 impl Drop for ListenerGroup {
@@ -347,6 +368,12 @@ impl GroupListener {
     pub fn audio_error(&self) -> Option<String> {
         self.group.audio_error(self.place)
     }
+
+    /// Plays its samples at least `least` after their presentation times
+    /// (see [`ListenerGroup::set_least_delay`]).
+    pub fn set_least_delay(&self, least: Duration) {
+        self.group.set_least_delay(self.place, least);
+    }
 }
 
 impl Drop for GroupListener {
@@ -381,6 +408,12 @@ impl Listener {
     /// [`ListenerGroup::audio_error`]).
     pub fn audio_error(&self) -> Option<String> {
         self.group.audio_error()
+    }
+
+    /// Plays its samples at least `least` after their presentation times
+    /// (see [`ListenerGroup::set_least_delay`]).
+    pub fn set_least_delay(&self, least: Duration) {
+        self.group.set_least_delay(least);
     }
 }
 
@@ -660,6 +693,8 @@ fn take_frame(stream: &mut Running, frame: &[u8], samples: &mut Vec<f32>, clock:
             counters.delay.store(delay, Ordering::Relaxed);
             counters.playout_error.store(error, Ordering::Relaxed);
         }
+        let least = counters.least_delay.load(Ordering::Relaxed);
+        output.set_least_delay(Duration::from_nanos(least.max(0) as u64));
     }
 }
 

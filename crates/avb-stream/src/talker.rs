@@ -27,7 +27,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -53,6 +53,11 @@ const ETHERNET_LEN: usize = 18;
 /// nanoseconds: a frame sent later than this before its presentation time
 /// would be late.
 const CROSSING: i64 = 500_000;
+/// The least a voice's presentation times stay ahead of its frames going
+/// out, in nanoseconds, once taken back toward its samples' capture: room
+/// for the thread waking late and the network, as a stream's own allowance
+/// is.
+const LEAST_AHEAD: i64 = 5_000_000;
 /// How far ahead of its time the thread hands a frame over, stamped with
 /// its departure time, where the socket takes departure times.
 pub const LAUNCH_AHEAD: Duration = Duration::from_millis(2);
@@ -156,6 +161,12 @@ pub struct TalkerStats {
     /// The group's frames the card's queue dropped, their launch times
     /// passed or not valid: refused as handed over, or dropped later.
     pub launches_missed: u64,
+    /// How long its source's samples wait from their capture until their
+    /// frame, once measured, and how much of that its presentation times
+    /// take back, in nanoseconds: the rest plays that much later than its
+    /// presentation time says. A voice's are taken back as far as its max
+    /// transit time leaves room; no other's.
+    pub capture: Option<(i64, i64)>,
 }
 
 /// A stream's own counters, its audio's peaks, whether it is muted, and
@@ -168,6 +179,11 @@ struct StreamCounters {
     peaks: Peaks,
     muted: AtomicBool,
     fault: Lock<Option<Arc<DeviceFault>>>,
+    /// Whether its stream's source has said its wait from capture, the
+    /// wait, and how much of it the presentation times take back.
+    captured: AtomicBool,
+    capture_lag: AtomicI64,
+    stamped_back: AtomicI64,
 }
 
 /// The group's counters, which its streams share.
@@ -394,6 +410,17 @@ impl TalkerGroup {
                         read(&counters.send_errors),
                     )
                 });
+        let capture = self
+            .shared
+            .counters
+            .get(place)
+            .filter(|counters| counters.captured.load(Ordering::Relaxed))
+            .map(|counters| {
+                (
+                    counters.capture_lag.load(Ordering::Relaxed),
+                    counters.stamped_back.load(Ordering::Relaxed),
+                )
+            });
         TalkerStats {
             frames_sent,
             frames_late,
@@ -406,6 +433,7 @@ impl TalkerGroup {
             drift_ppm: group.drift_ppm.load(Ordering::Relaxed),
             launching: group.launching.load(Ordering::Relaxed),
             launches_missed: read(&group.launches_missed),
+            capture,
         }
     }
 
@@ -647,6 +675,10 @@ struct Running {
     next: u64,
     /// The mr bit its frames carry.
     media_reset: MediaReset,
+    /// How far its presentation times are taken back toward its samples'
+    /// capture, in nanoseconds, and whether its source has said its wait.
+    stamped_back: i64,
+    lag_known: bool,
 }
 
 /// A stream's mr bit, which changes as its media clock starts again. A
@@ -703,6 +735,8 @@ impl Running {
             frame_samples: frame_samples.max(1),
             next: 0,
             media_reset: MediaReset::default(),
+            stamped_back: 0,
+            lag_known: false,
         }
     }
 
@@ -926,6 +960,9 @@ fn take_changes(
                 });
                 let mut made = Running::new(config.mac, stream, media, input, frame_samples);
                 made.next = made.first_from(start);
+                if let Some(counters) = shared.counters.get(place) {
+                    counters.captured.store(false, Ordering::Relaxed);
+                }
                 *slot = Some(made);
             }
         }
@@ -1069,12 +1106,34 @@ fn run(
         let Some(stream) = running[place].as_mut() else {
             continue;
         };
+        let transit = stream.stream.max_transit_time.as_nanos() as i64;
+        let counters = &shared.counters[place];
+        // Once its source says how long its samples wait from capture, a
+        // voice's presentation times are taken back toward their capture,
+        // as far as its max transit time leaves room; the mr bit tells
+        // listeners of the step, early on, as its source fills.
+        if !stream.lag_known
+            && let Some(lag) = stream.input.as_ref().and_then(Input::capture_lag)
+        {
+            let lag = lag.as_nanos() as i64;
+            stream.lag_known = true;
+            if stream.input.as_ref().is_some_and(Input::is_voice) {
+                stream.stamped_back = lag.min(transit - LEAST_AHEAD).max(0);
+                if stream.stamped_back > 0 {
+                    stream.media_reset.restart();
+                }
+            }
+            counters.capture_lag.store(lag, Ordering::Relaxed);
+            counters
+                .stamped_back
+                .store(stream.stamped_back, Ordering::Relaxed);
+            counters.captured.store(true, Ordering::Relaxed);
+        }
         // A frame sent late still arrives in time while its presentation
         // time is far enough ahead.
-        let transit = stream.stream.max_transit_time.as_nanos() as i64;
-        let allowed = (transit - CROSSING).max(transit / 2);
+        let presents_ahead = transit - stream.stamped_back;
+        let allowed = (presents_ahead - CROSSING).max(presents_ahead / 2);
         let now = clock.now();
-        let counters = &shared.counters[place];
         if now - due > allowed {
             // Too late to arrive in time, as when the thread woke late:
             // the stream goes on from its first frame late by half the
@@ -1088,7 +1147,7 @@ fn run(
             continue;
         }
         let muted = counters.muted.load(Ordering::Relaxed);
-        let block = stream.build(due + transit, &counters.peaks, muted);
+        let block = stream.build(due + presents_ahead, &counters.peaks, muted);
         // The thread can be held up after the check as well, reading the
         // source or preempted: a frame that would now arrive late is left
         // out, the packetizer having counted past it already.
