@@ -21,7 +21,7 @@ gptp = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gptp = { workspace = true, features = ["std"] }
-libc = "0.2"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 avb-mrp = { workspace = true, features = ["std"] }
+libc = "0.2"
