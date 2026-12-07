@@ -1,6 +1,6 @@
 //! Calls between computers: who can be called, and ringing them, as AECP
 //! vendor unique messages under Scramble Tools' MA-S `8C-1F-64-36-C`,
-//! sub-protocol `0x0CA`.
+//! sub-protocol `0x009`.
 //!
 //! Every message starts with the same fields after the protocol ID:
 //!
@@ -30,8 +30,8 @@ use crate::macros::{code, flags};
 use crate::stream_format::StreamFormat;
 use core::fmt;
 
-/// Scramble Tools' MA-S `8C-1F-64-36-C` with the sub-protocol `0x0CA`.
-pub const CALL_PROTOCOL_ID: [u8; 6] = [0x8c, 0x1f, 0x64, 0x36, 0xc0, 0xca];
+/// Scramble Tools' MA-S `8C-1F-64-36-C` with the sub-protocol `0x009`.
+pub const CALL_PROTOCOL_ID: [u8; 6] = [0x8c, 0x1f, 0x64, 0x36, 0xc0, 0x09];
 
 /// The version this crate sends: 2, which carries a side's streams.
 pub const CALL_VERSION: u16 = 2;
@@ -504,6 +504,12 @@ mod tests {
         assert_eq!(ProbeAnswer::decode(decoded.data).unwrap(), answer);
     }
 
+    /// The ID Scramble Tools' EUI registry gives calls.
+    #[test]
+    fn calls_go_under_the_registry_s_protocol_id() {
+        assert_eq!(CALL_PROTOCOL_ID, [0x8c, 0x1f, 0x64, 0x36, 0xc0, 0x09]);
+    }
+
     #[test]
     fn a_later_version_is_read_and_its_new_fields_ignored() {
         let mut payload = vec![0, 2, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 2, b'P', b'i'];
@@ -558,6 +564,15 @@ mod tests {
             CallMessage::from_pdu(&pdu(
                 header,
                 [0x8c, 0x1f, 0x64, 0x36, 0xc0, 0x07],
+                &version_0
+            )),
+            Err(CallError::Decode(DecodeError::WrongProtocol))
+        );
+        // C0:CA, which calls used before the registry gave them C0:09.
+        assert_eq!(
+            CallMessage::from_pdu(&pdu(
+                header,
+                [0x8c, 0x1f, 0x64, 0x36, 0xc0, 0xca],
                 &version_0
             )),
             Err(CallError::Decode(DecodeError::WrongProtocol))
