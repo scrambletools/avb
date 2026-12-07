@@ -254,6 +254,70 @@ pub fn encode(messages: &[Message], format: &Format) -> Vec<u8> {
     pdu
 }
 
+/// The most octets an MRPDU takes, from its ProtocolVersion on: an
+/// untagged frame's payload.
+pub const MAX_LENGTH: usize = 1500;
+
+/// Encodes `messages` as MRPDUs of at most `max_length` octets each, in
+/// order. A message that does not fit goes on in the next MRPDU, its
+/// LeaveAll with its first part only, as LeaveAll applies to the
+/// attribute type and would take back the values sent before it. What
+/// fits in one MRPDU comes out as [`encode`] has it.
+pub fn encode_within(messages: &[Message], format: &Format, max_length: usize) -> Vec<Vec<u8>> {
+    // The ProtocolVersion and the EndMark after the messages.
+    const MRPDU_OVERHEAD: usize = 3;
+    // AttributeType, AttributeLength, the AttributeListLength where the
+    // application has one, and the EndMark after the vectors.
+    let message_overhead = if format.list_length { 6 } else { 4 };
+    let mut parts: Vec<Vec<Message>> = Vec::new();
+    let mut part: Vec<Message> = Vec::new();
+    let mut part_length = MRPDU_OVERHEAD;
+    for message in messages {
+        let Some(length) = (format.first_value_length)(message.attribute_type) else {
+            continue;
+        };
+        let mut piece = Message {
+            attribute_type: message.attribute_type,
+            leave_all: message.leave_all,
+            values: Vec::new(),
+        };
+        // A LeaveAll with no values still takes a vector of zeros.
+        let mut piece_length = message_overhead;
+        if message.values.is_empty() {
+            piece_length += 2 + length;
+        }
+        for (value, event, four_packed) in &message.values {
+            let vector = 2 + length + 1 + usize::from(four_packed.is_some());
+            let starts_empty = part.is_empty() && piece.values.is_empty();
+            if part_length + piece_length + vector > max_length && !starts_empty {
+                if !piece.values.is_empty() {
+                    let rest = Message {
+                        attribute_type: message.attribute_type,
+                        leave_all: false,
+                        values: Vec::new(),
+                    };
+                    part.push(core::mem::replace(&mut piece, rest));
+                }
+                parts.push(core::mem::take(&mut part));
+                part_length = MRPDU_OVERHEAD;
+                piece_length = message_overhead;
+            }
+            piece.values.push((value.clone(), *event, *four_packed));
+            piece_length += vector;
+        }
+        if part_length + piece_length > max_length && !part.is_empty() {
+            parts.push(core::mem::take(&mut part));
+            part_length = MRPDU_OVERHEAD;
+        }
+        part.push(piece);
+        part_length += piece_length;
+    }
+    if !part.is_empty() {
+        parts.push(part);
+    }
+    parts.iter().map(|part| encode(part, format)).collect()
+}
+
 /// Adds `index` to the big-endian number in `octets`, in place.
 pub(crate) fn add(octets: &mut [u8], index: u16) {
     let mut carry = u32::from(index);
@@ -388,5 +452,133 @@ mod tests {
             decode(&[0, 9, 3, 0, 0, 0, 0], &msrp::FORMAT),
             Decoded::default()
         );
+    }
+
+    fn talkers(count: u8) -> Vec<(Vec<u8>, Event, Option<u8>)> {
+        (0..count)
+            .map(|index| (Vec::from([index; 25]), Event::JoinIn, None))
+            .collect()
+    }
+
+    #[test]
+    fn messages_that_fit_make_one_mrpdu_as_encode_has_it() {
+        let messages = [
+            Message {
+                attribute_type: msrp::attribute::TALKER_ADVERTISE,
+                leave_all: true,
+                values: talkers(3),
+            },
+            Message {
+                attribute_type: msrp::attribute::DOMAIN,
+                leave_all: true,
+                values: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            encode_within(&messages, &msrp::FORMAT, MAX_LENGTH),
+            [encode(&messages, &msrp::FORMAT)]
+        );
+        assert!(encode_within(&[], &msrp::FORMAT, MAX_LENGTH).is_empty());
+    }
+
+    /// The 26 talkers a bridge declared at once on 2026-12-07, as Talker
+    /// Failed leaving and Talker Advertise new, took ~1.7 KB in one.
+    #[test]
+    fn a_long_message_goes_on_in_the_next_mrpdu() {
+        let failed: Vec<_> = (0..26u8)
+            .map(|index| (Vec::from([index; 34]), Event::Lv, None))
+            .collect();
+        let messages = [
+            Message {
+                attribute_type: msrp::attribute::TALKER_ADVERTISE,
+                leave_all: true,
+                values: talkers(26),
+            },
+            Message {
+                attribute_type: msrp::attribute::TALKER_FAILED,
+                leave_all: true,
+                values: failed.clone(),
+            },
+            Message {
+                attribute_type: msrp::attribute::DOMAIN,
+                leave_all: true,
+                values: Vec::new(),
+            },
+        ];
+        assert!(encode(&messages, &msrp::FORMAT).len() > MAX_LENGTH);
+        let pdus = encode_within(&messages, &msrp::FORMAT, MAX_LENGTH);
+        assert_eq!(pdus.len(), 2);
+        assert!(pdus.iter().all(|pdu| pdu.len() <= MAX_LENGTH));
+        let decoded: Vec<Decoded> = pdus.iter().map(|pdu| decode(pdu, &msrp::FORMAT)).collect();
+        // Each type's LeaveAll once, before any of its values.
+        assert_eq!(
+            decoded[0].leave_all,
+            [
+                msrp::attribute::TALKER_ADVERTISE,
+                msrp::attribute::TALKER_FAILED
+            ]
+        );
+        assert_eq!(decoded[1].leave_all, [msrp::attribute::DOMAIN]);
+        let values: Vec<_> = decoded
+            .into_iter()
+            .flat_map(|decoded| decoded.values)
+            .map(|value| (value.attribute_type, value.value, value.event))
+            .collect();
+        let sent: Vec<_> = talkers(26)
+            .into_iter()
+            .map(|(value, event, _)| (msrp::attribute::TALKER_ADVERTISE, value, event))
+            .chain(
+                failed
+                    .into_iter()
+                    .map(|(value, event, _)| (msrp::attribute::TALKER_FAILED, value, event)),
+            )
+            .collect();
+        assert_eq!(values, sent);
+    }
+
+    #[test]
+    fn mvrp_and_listener_vectors_split_too() {
+        let vlans: Vec<_> = (1..=400u16)
+            .map(|vid| (Vec::from(vid.to_be_bytes()), Event::JoinMt, None))
+            .collect();
+        let messages = [Message {
+            attribute_type: mvrp::VID,
+            leave_all: false,
+            values: vlans.clone(),
+        }];
+        let pdus = encode_within(&messages, &mvrp::FORMAT, MAX_LENGTH);
+        assert!(pdus.len() > 1 && pdus.iter().all(|pdu| pdu.len() <= MAX_LENGTH));
+        let heard: Vec<_> = pdus
+            .iter()
+            .flat_map(|pdu| decode(pdu, &mvrp::FORMAT).values)
+            .map(|value| value.value)
+            .collect();
+        assert_eq!(
+            heard,
+            vlans
+                .into_iter()
+                .map(|(value, ..)| value)
+                .collect::<Vec<_>>()
+        );
+        let listeners: Vec<_> = (0..150u8)
+            .map(|index| (Vec::from([index; 8]), Event::JoinIn, Some(2)))
+            .collect();
+        let messages = [Message {
+            attribute_type: msrp::attribute::LISTENER,
+            leave_all: false,
+            values: listeners.clone(),
+        }];
+        let pdus = encode_within(&messages, &msrp::FORMAT, MAX_LENGTH);
+        assert!(pdus.len() > 1 && pdus.iter().all(|pdu| pdu.len() <= MAX_LENGTH));
+        let heard: Vec<_> = pdus
+            .iter()
+            .flat_map(|pdu| decode(pdu, &msrp::FORMAT).values)
+            .map(|value| (value.value, value.four_packed))
+            .collect();
+        let sent: Vec<_> = listeners
+            .into_iter()
+            .map(|(value, _, four_packed)| (value, four_packed))
+            .collect();
+        assert_eq!(heard, sent);
     }
 }

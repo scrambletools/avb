@@ -685,10 +685,11 @@ impl Participant {
             messages.sort_by_key(|message| message.attribute_type);
         }
         self.leave_all_due = false;
-        if !messages.is_empty() {
-            self.outgoing
-                .push_back(mrpdu::encode(&messages, &self.format));
-        }
+        self.outgoing.extend(mrpdu::encode_within(
+            &messages,
+            &self.format,
+            mrpdu::MAX_LENGTH,
+        ));
     }
 
     /// The next MRPDU payload to send.
@@ -820,6 +821,51 @@ mod tests {
                 value: stream,
             }]
         );
+    }
+
+    /// More declarations than one frame holds go out in as many MRPDUs as
+    /// they need, each within a frame, and stay registered through
+    /// LeaveAll cycles.
+    #[test]
+    fn many_talkers_go_out_in_mrpdus_that_fit_a_frame() {
+        let mut bridge = Participant::new(msrp::FORMAT, ms(0), 3);
+        let mut peer = Participant::new(msrp::FORMAT, ms(0), 4);
+        let streams = 80u64;
+        for index in 0..streams {
+            let value = msrp::talker_value(&TalkerDeclaration {
+                stream_id: 0x9c6b_0030_9a2b_0000 + index,
+                destination: MacAddress([0x91, 0xe0, 0xf0, 0x00, 0x12, index as u8]),
+                vlan_id: 2,
+                max_frame_size: 224,
+                max_interval_frames: 1,
+                priority: 3,
+                rank: true,
+                accumulated_latency: 0,
+                failure: None,
+                event: Event::New,
+            });
+            bridge.declare(ms(0), msrp::attribute::TALKER_ADVERTISE, value, None);
+        }
+        let mut longest = 0;
+        let mut left = Vec::new();
+        for now in (0..=40_000).step_by(10).map(ms) {
+            bridge.handle_timeout(now);
+            peer.handle_timeout(now);
+            while let Some(pdu) = bridge.poll_transmit() {
+                longest = longest.max(pdu.len());
+                peer.handle_pdu(now, &pdu);
+            }
+            while let Some(pdu) = peer.poll_transmit() {
+                bridge.handle_pdu(now, &pdu);
+            }
+            left.extend(
+                core::iter::from_fn(|| peer.poll_event())
+                    .filter(|event| matches!(event, Registration::Left { .. })),
+            );
+        }
+        assert!(longest <= mrpdu::MAX_LENGTH, "{longest} octets");
+        assert_eq!(peer.registered().count() as u64, streams);
+        assert!(left.is_empty(), "{left:?}");
     }
 
     /// Withdrawn while still new, after its first New went out, a
