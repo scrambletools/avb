@@ -90,7 +90,10 @@ pub struct Decoded {
 
 /// Decodes an MRPDU's payload, from its ProtocolVersion on. What follows
 /// a part that does not decode is left out, as are unknown attribute
-/// types.
+/// types. A vector whose ThreePackedEvents hold an octet no three events
+/// make, 216 or more, ends the MRPDU there: the values before it stay,
+/// and the rest of its attribute list and every message after it are
+/// left out, as the AVB Core profile's CORE-11 has a receiver do.
 pub fn decode(pdu: &[u8], format: &Format) -> Decoded {
     let mut decoded = Decoded::default();
     let Some((&_version, mut rest)) = pdu.split_first() else {
@@ -146,37 +149,54 @@ pub fn decode(pdu: &[u8], format: &Format) -> Decoded {
                 }
             },
         );
-        rest = if format.list_length {
-            next
-        } else {
-            match used {
-                Some(used) => &list[used..],
-                None => break,
-            }
+        rest = match used {
+            ListEnd::Invalid => break,
+            ListEnd::At(used) if !format.list_length => &list[used..],
+            ListEnd::Short if !format.list_length => break,
+            ListEnd::At(_) | ListEnd::Short => next,
         };
     }
     decoded
 }
 
+/// The first octet past the ThreePackedEvents that three events make,
+/// 6 * 6 * 6 (10.8.2.10).
+const THREE_PACKED_END: u8 = 216;
+
+/// How an attribute list ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListEnd {
+    /// At its EndMark, or where its octets did, after this many octets.
+    At(usize),
+    /// Inside a vector, its octets run out.
+    Short,
+    /// At a vector whose ThreePackedEvents hold an octet no three events
+    /// make; that vector is not passed on.
+    Invalid,
+}
+
 /// Calls `each` with every vector attribute of an attribute list: its
 /// LeaveAll, first value, three- and four-packed events and number of
-/// values. Returns how many octets the list took through its EndMark, or
-/// `None` when it ran out first.
+/// values. Says how the list ended.
 fn vectors(
     mut list: &[u8],
     length: usize,
     four: bool,
     mut each: impl FnMut(bool, &[u8], &[u8], &[u8], u16),
-) -> Option<usize> {
+) -> ListEnd {
     let total = list.len();
     loop {
         let [high, low, rest @ ..] = list else {
             // Without an EndMark the list ends where its octets do.
-            return list.is_empty().then_some(total);
+            return if list.is_empty() {
+                ListEnd::At(total)
+            } else {
+                ListEnd::Short
+            };
         };
         let header = u16::from_be_bytes([*high, *low]);
         if header == 0 {
-            return Some(total - rest.len());
+            return ListEnd::At(total - rest.len());
         }
         let count = header & NUMBER_OF_VALUES;
         let threes = usize::from(count).div_ceil(3);
@@ -187,10 +207,13 @@ fn vectors(
         };
         let size = length + threes + fours;
         if rest.len() < size {
-            return None;
+            return ListEnd::Short;
         }
         let (first, packed) = rest[..size].split_at(length);
         let (events, four_events) = packed.split_at(threes);
+        if events.iter().any(|&packed| packed >= THREE_PACKED_END) {
+            return ListEnd::Invalid;
+        }
         each(header & LEAVE_ALL != 0, first, events, four_events, count);
         list = &rest[size..];
     }
@@ -425,6 +448,87 @@ mod tests {
             0x0001_0203_0405_0700u64.to_be_bytes()
         );
         assert_eq!(decoded.values[1].four_packed, Some(1));
+    }
+
+    /// One Listener vector: its header, first value, three- and
+    /// four-packed events.
+    fn listener_vector(stream: u64, three: u8, four: u8) -> Vec<u8> {
+        let mut vector = Vec::from([0x00, 0x01]);
+        vector.extend_from_slice(&stream.to_be_bytes());
+        vector.extend_from_slice(&[three, four]);
+        vector
+    }
+
+    /// An MSRP Listener message of `vectors`, its EndMark, and a Talker
+    /// Advertise message after it, closed by the MRPDU's EndMark.
+    fn listeners_then_a_talker(vectors: &[Vec<u8>]) -> Vec<u8> {
+        let mut list: Vec<u8> = vectors.concat();
+        list.extend_from_slice(&[0, 0]);
+        let mut pdu = Vec::from([0, msrp::attribute::LISTENER, 8]);
+        pdu.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        pdu.extend_from_slice(&list);
+        let talker = Message {
+            attribute_type: msrp::attribute::TALKER_ADVERTISE,
+            leave_all: false,
+            values: Vec::from([(Vec::from([0x11u8; 25]), Event::JoinIn, None)]),
+        };
+        pdu.extend_from_slice(&encode(&[talker], &msrp::FORMAT)[1..]);
+        pdu
+    }
+
+    /// The conformance test's MRPDU: a ThreePackedEvent of 255, which
+    /// read on as 255 / 36 % 6 would be JoinIn, then a proper Listener
+    /// Ready. Neither is taken, nor the message after them.
+    #[test]
+    fn an_invalid_three_packed_event_ends_the_mrpdu() {
+        let stream = 0x0001_0203_0405_0607u64;
+        let pdu = listeners_then_a_talker(&[
+            listener_vector(stream ^ 0x5a5a, 0xff, 0x80),
+            listener_vector(stream, 36, 0x80),
+        ]);
+        assert!(decode(&pdu, &msrp::FORMAT).values.is_empty());
+        // Each octet from 216 on is invalid, and 215, the last that three
+        // events make (Lv, Lv, Lv), is not.
+        for three in [216, 217, 254] {
+            let pdu = listeners_then_a_talker(&[listener_vector(stream, three, 0x80)]);
+            assert!(decode(&pdu, &msrp::FORMAT).values.is_empty(), "{three}");
+        }
+        let pdu = listeners_then_a_talker(&[listener_vector(stream, 215, 0x80)]);
+        let decoded = decode(&pdu, &msrp::FORMAT);
+        assert_eq!(decoded.values[0].event, Event::Lv);
+        assert_eq!(decoded.values.len(), 2);
+    }
+
+    /// The vectors before the invalid one stay.
+    #[test]
+    fn values_before_an_invalid_vector_stay() {
+        let pdu = listeners_then_a_talker(&[
+            listener_vector(1, 36, 0x80),
+            listener_vector(2, 0xff, 0x80),
+            listener_vector(3, 36, 0x80),
+        ]);
+        let decoded = decode(&pdu, &msrp::FORMAT);
+        assert_eq!(decoded.values.len(), 1);
+        assert_eq!(decoded.values[0].value, 1u64.to_be_bytes());
+        assert_eq!(decoded.values[0].event, Event::JoinIn);
+        assert_eq!(decoded.values[0].four_packed, Some(2));
+        // Without the invalid one, both listeners and the talker are taken.
+        let pdu =
+            listeners_then_a_talker(&[listener_vector(1, 36, 0x80), listener_vector(3, 36, 0x80)]);
+        assert_eq!(decode(&pdu, &msrp::FORMAT).values.len(), 3);
+    }
+
+    /// MVRP has no AttributeListLength: an invalid vector ends it too.
+    #[test]
+    fn an_invalid_mvrp_vector_ends_the_mrpdu() {
+        // VID 7 with 250, then a message with VID 2 JoinIn.
+        let pdu = [
+            0, 1, 2, 0, 1, 0, 7, 250, 0, 0, 1, 2, 0, 1, 0, 2, 36, 0, 0, 0, 0,
+        ];
+        assert!(decode(&pdu, &mvrp::FORMAT).values.is_empty());
+        let mut valid = pdu;
+        valid[7] = 36;
+        assert_eq!(decode(&valid, &mvrp::FORMAT).values.len(), 2);
     }
 
     #[test]
