@@ -283,8 +283,8 @@ fn binding_probes_the_talker_and_unbinding_undoes_it() {
     });
     let settled = settled.expect("the probe found the stream");
     assert_eq!(
-        (settled.stream_id, settled.destination),
-        (STREAM, DESTINATION)
+        (settled.stream_id, settled.destination, settled.vlan_id),
+        (STREAM, DESTINATION, atdecc::entity::SR_CLASS_VLAN)
     );
     let binding = network
         .controller
@@ -311,6 +311,24 @@ fn binding_probes_the_talker_and_unbinding_undoes_it() {
     // The listener lets go of the talker, as one outside Milan keeps the
     // connection the probe made until told.
     assert_eq!(network.disconnects(), [(TALKER, 0, LISTENER, 0)]);
+}
+
+/// A talker answers a probe with the VLAN it declares its stream on, the
+/// SR classes' own until told another (AVB Core CORE-20).
+#[test]
+fn a_probe_answer_carries_the_streams_vlan() {
+    let mut network = Network::new();
+    network.talker.set_output_vlan(0, 7);
+    network.controller.discover(None);
+    network.run(3000);
+    let now = network.now;
+    network.controller.connect(now, (TALKER, 0), (LISTENER, 0));
+    network.run(1000);
+    let settled = network.entity_events.iter().find_map(|event| match event {
+        EntityEvent::InputSettled { index: 0, stream } => Some(*stream),
+        _ => None,
+    });
+    assert_eq!(settled.map(|stream| stream.vlan_id), Some(7));
 }
 
 /// Stopping and starting a stream are sent as AEM commands for the
