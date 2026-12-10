@@ -117,7 +117,7 @@ pub struct InputBinding {
 pub struct ProbedStream {
     pub stream_id: StreamId,
     pub destination: MacAddress,
-    /// Zero for the SR class's VLAN.
+    /// The VLAN the talker said, where zero means its SR class's.
     pub vlan_id: u16,
 }
 
@@ -191,10 +191,16 @@ struct Input {
     counters: [u32; 32],
 }
 
+/// The SR classes' VLAN where no MSRP Domain says another (IEEE 802.1Q
+/// 35.2.2.8.4's default SRclassVID).
+pub const SR_CLASS_VLAN: u16 = 2;
+
 #[derive(Debug, Clone)]
 struct Output {
     stream_id: StreamId,
     destination: MacAddress,
+    /// The VLAN its stream is declared on.
+    vlan_id: u16,
     reservation: OutputReservation,
     max_transit_time: u32,
     counters: [u32; 32],
@@ -302,6 +308,7 @@ impl Entity {
             .map(|(stream, &(stream_id, destination))| Output {
                 stream_id,
                 destination,
+                vlan_id: SR_CLASS_VLAN,
                 reservation: OutputReservation::default(),
                 max_transit_time: default_transit(stream.class_b()),
                 counters: [0; 32],
@@ -844,6 +851,19 @@ impl Entity {
         };
         if output.destination != destination {
             output.destination = destination;
+            self.notify_stream_info(DescriptorType::STREAM_OUTPUT, index);
+        }
+    }
+
+    /// Declares output `index`'s stream on `vlan_id` from now on, as when
+    /// an MSRP Domain moved its SR class to another VLAN, telling
+    /// registered controllers. Every output starts on [`SR_CLASS_VLAN`].
+    pub fn set_output_vlan(&mut self, index: u16, vlan_id: u16) {
+        let Some(output) = self.outputs.get_mut(usize::from(index)) else {
+            return;
+        };
+        if output.vlan_id != vlan_id {
+            output.vlan_id = vlan_id;
             self.notify_stream_info(DescriptorType::STREAM_OUTPUT, index);
         }
     }
@@ -1455,7 +1475,7 @@ impl Entity {
                 AcmpMessageType::PROBE_TX_COMMAND | AcmpMessageType::GET_TX_STATE_COMMAND => {
                     response.stream_id = output.stream_id;
                     response.stream_dest_mac = output.destination;
-                    response.stream_vlan_id = 0;
+                    response.stream_vlan_id = output.vlan_id;
                     response.connection_count = output.reservation.ready_listeners;
                     response.flags = AcmpFlags::default();
                     // No address yet, as while MAAP claims one: a probing
@@ -2424,6 +2444,7 @@ impl Entity {
         let mut flags = StreamInfoFlags::STREAM_FORMAT_VALID;
         let mut stream_id = StreamId(0);
         let mut destination = MacAddress([0; 6]);
+        let mut vlan_id = SR_CLASS_VLAN;
         let mut latency = 0;
         let mut failure = (0, 0);
         let mut flags_ex = 0u32;
@@ -2435,6 +2456,7 @@ impl Entity {
                 format = self.model.outputs[usize::from(index)].current_format;
                 stream_id = output.stream_id;
                 destination = output.destination;
+                vlan_id = output.vlan_id;
                 flags |= StreamInfoFlags::STREAM_ID_VALID | StreamInfoFlags::STREAM_VLAN_ID_VALID;
                 if destination != UNADDRESSED {
                     flags |= StreamInfoFlags::STREAM_DEST_MAC_VALID;
@@ -2464,6 +2486,10 @@ impl Entity {
                     probing = 3;
                     stream_id = stream.stream_id;
                     destination = stream.destination;
+                    // A talker answering 0 means its SR class's VLAN.
+                    if stream.vlan_id != 0 {
+                        vlan_id = stream.vlan_id;
+                    }
                     flags |= StreamInfoFlags::STREAM_ID_VALID
                         | StreamInfoFlags::STREAM_DEST_MAC_VALID
                         | StreamInfoFlags::STREAM_VLAN_ID_VALID;
@@ -2497,7 +2523,7 @@ impl Entity {
         answer.push(failure.0);
         answer.push(0);
         answer.extend_from_slice(&failure.1.to_be_bytes());
-        answer.extend_from_slice(&2u16.to_be_bytes()); // stream_vlan_id
+        answer.extend_from_slice(&vlan_id.to_be_bytes());
         answer.extend_from_slice(&[0, 0]);
         answer.extend_from_slice(&flags_ex.to_be_bytes());
         answer.push((probing << 5) | acmp_status);
