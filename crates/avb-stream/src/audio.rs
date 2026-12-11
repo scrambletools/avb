@@ -43,8 +43,9 @@ pub enum Source {
     },
     /// An audio input carrying speech, as a call's, by name or the default
     /// one: as a [`Source::Device`], but held as short as it bears, the
-    /// device asked for chunks of 5 ms and 5 ms kept beyond them, about
-    /// 10 ms sooner than a device's chunks and margin otherwise.
+    /// device asked for chunks of 5 ms, or 384 frames on Linux, and 5 ms
+    /// kept beyond them, about 10 ms sooner than a device's chunks and
+    /// margin otherwise.
     Voice {
         name: Option<String>,
         first_channel: u16,
@@ -853,6 +854,9 @@ enum InputKind {
 /// this share of a second: 5 ms.
 const VOICE_SHARE: usize = 200;
 
+/// On Linux a voice asks 384 frames, which PipeWire's ALSA plugin makes 256-frame periods of, so cpal's capture never spins.
+const LINUX_VOICE_FRAMES: u32 = 384;
+
 /// How long a stream waits for a device it opened to fill the buffer's
 /// margin, sending silence.
 const FILLING_AT_MOST: Duration = Duration::from_secs(1);
@@ -895,13 +899,17 @@ impl Input {
                     let supported = device.default_input_config().map_err(device_error)?;
                     let mut config = supported.config();
                     config.sample_rate = device_rate;
-                    // A voice's chunks of 5 ms, within what the device
+                    // A voice's short chunks, within what the device
                     // takes; its own if it says nothing of them.
                     if voice
                         && let cpal::SupportedBufferSize::Range { min, max } =
                             *supported.buffer_size()
                     {
-                        let chunk = device_rate / VOICE_SHARE as u32;
+                        let chunk = if cfg!(target_os = "linux") {
+                            LINUX_VOICE_FRAMES
+                        } else {
+                            device_rate / VOICE_SHARE as u32
+                        };
                         config.buffer_size = cpal::BufferSize::Fixed(chunk.clamp(min, max));
                     }
                     let open = |config: cpal::StreamConfig| {
