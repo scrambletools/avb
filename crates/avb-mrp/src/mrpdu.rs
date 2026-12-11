@@ -88,12 +88,7 @@ pub struct Decoded {
     pub values: Vec<Value>,
 }
 
-/// Decodes an MRPDU's payload, from its ProtocolVersion on. What follows
-/// a part that does not decode is left out, as are unknown attribute
-/// types. A vector whose ThreePackedEvents hold an octet no three events
-/// make, 216 or more, ends the MRPDU there: the values before it stay,
-/// and the rest of its attribute list and every message after it are
-/// left out, as the AVB Core profile's CORE-11 has a receiver do.
+/// Decodes an MRPDU from its ProtocolVersion on, up to the first part that doesn't decode.
 pub fn decode(pdu: &[u8], format: &Format) -> Decoded {
     let mut decoded = Decoded::default();
     let Some((&_version, mut rest)) = pdu.split_first() else {
@@ -159,8 +154,7 @@ pub fn decode(pdu: &[u8], format: &Format) -> Decoded {
     decoded
 }
 
-/// The first octet past the ThreePackedEvents that three events make,
-/// 6 * 6 * 6 (10.8.2.10).
+/// The lowest octet no three events make, 6 * 6 * 6 (10.8.2.10).
 const THREE_PACKED_END: u8 = 216;
 
 /// How an attribute list ended.
@@ -170,14 +164,11 @@ enum ListEnd {
     At(usize),
     /// Inside a vector, its octets run out.
     Short,
-    /// At a vector whose ThreePackedEvents hold an octet no three events
-    /// make; that vector is not passed on.
+    /// At a ThreePackedEvent no three events make, which ends the MRPDU (AVB Core CORE-11).
     Invalid,
 }
 
-/// Calls `each` with every vector attribute of an attribute list: its
-/// LeaveAll, first value, three- and four-packed events and number of
-/// values. Says how the list ended.
+/// Calls `each(leave_all, first_value, three_packed, four_packed, count)` for every vector.
 fn vectors(
     mut list: &[u8],
     length: usize,
@@ -450,8 +441,6 @@ mod tests {
         assert_eq!(decoded.values[1].four_packed, Some(1));
     }
 
-    /// One Listener vector: its header, first value, three- and
-    /// four-packed events.
     fn listener_vector(stream: u64, three: u8, four: u8) -> Vec<u8> {
         let mut vector = Vec::from([0x00, 0x01]);
         vector.extend_from_slice(&stream.to_be_bytes());
@@ -459,8 +448,6 @@ mod tests {
         vector
     }
 
-    /// An MSRP Listener message of `vectors`, its EndMark, and a Talker
-    /// Advertise message after it, closed by the MRPDU's EndMark.
     fn listeners_then_a_talker(vectors: &[Vec<u8>]) -> Vec<u8> {
         let mut list: Vec<u8> = vectors.concat();
         list.extend_from_slice(&[0, 0]);
@@ -476,9 +463,7 @@ mod tests {
         pdu
     }
 
-    /// The conformance test's MRPDU: a ThreePackedEvent of 255, which
-    /// read on as 255 / 36 % 6 would be JoinIn, then a proper Listener
-    /// Ready. Neither is taken, nor the message after them.
+    /// The conformance test's MRPDU: a ThreePackedEvent of 255, then a valid Listener Ready.
     #[test]
     fn an_invalid_three_packed_event_ends_the_mrpdu() {
         let stream = 0x0001_0203_0405_0607u64;
@@ -487,8 +472,7 @@ mod tests {
             listener_vector(stream, 36, 0x80),
         ]);
         assert!(decode(&pdu, &msrp::FORMAT).values.is_empty());
-        // Each octet from 216 on is invalid, and 215, the last that three
-        // events make (Lv, Lv, Lv), is not.
+        // Octets from 216 on are invalid; 215 is the last valid one (Lv, Lv, Lv).
         for three in [216, 217, 254] {
             let pdu = listeners_then_a_talker(&[listener_vector(stream, three, 0x80)]);
             assert!(decode(&pdu, &msrp::FORMAT).values.is_empty(), "{three}");
@@ -499,7 +483,6 @@ mod tests {
         assert_eq!(decoded.values.len(), 2);
     }
 
-    /// The vectors before the invalid one stay.
     #[test]
     fn values_before_an_invalid_vector_stay() {
         let pdu = listeners_then_a_talker(&[

@@ -191,8 +191,7 @@ struct Input {
     counters: [u32; 32],
 }
 
-/// The SR classes' VLAN where no MSRP Domain says another (IEEE 802.1Q
-/// 35.2.2.8.4's default SRclassVID).
+/// The SR classes' VLAN unless an MSRP Domain says another (IEEE 802.1Q 35.2.2.8.4).
 pub const SR_CLASS_VLAN: u16 = 2;
 
 #[derive(Debug, Clone)]
@@ -855,9 +854,7 @@ impl Entity {
         }
     }
 
-    /// Declares output `index`'s stream on `vlan_id` from now on, as when
-    /// an MSRP Domain moved its SR class to another VLAN, telling
-    /// registered controllers. Every output starts on [`SR_CLASS_VLAN`].
+    /// Declares output `index`'s stream on `vlan_id` from now on, telling registered controllers.
     pub fn set_output_vlan(&mut self, index: u16, vlan_id: u16) {
         let Some(output) = self.outputs.get_mut(usize::from(index)) else {
             return;

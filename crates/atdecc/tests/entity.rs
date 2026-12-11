@@ -313,8 +313,7 @@ fn binding_probes_the_talker_and_unbinding_undoes_it() {
     assert_eq!(network.disconnects(), [(TALKER, 0, LISTENER, 0)]);
 }
 
-/// A talker answers a probe with the VLAN it declares its stream on, the
-/// SR classes' own until told another (AVB Core CORE-20).
+/// AVB Core CORE-20: a probe answer gives the VLAN the talker declares its stream on.
 #[test]
 fn a_probe_answer_carries_the_streams_vlan() {
     let mut network = Network::new();
