@@ -15,7 +15,7 @@ readme = "README.md"
 atdecc = { path = "crates/atdecc", version = "0.3.1", default-features = false }
 avb-mrp = { path = "crates/avb-mrp", version = "0.1.8", default-features = false }
 avb-net = { path = "crates/avb-net", version = "0.1.7", default-features = false }
-avb-stream = { path = "crates/avb-stream", version = "0.6.0" }
+avb-stream = { path = "crates/avb-stream", version = "0.6.1" }
 # In its own repository, scrambletools/gptp.
 gptp = { version = "0.3.0", default-features = false }
 
