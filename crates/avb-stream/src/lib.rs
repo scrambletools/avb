@@ -16,6 +16,11 @@
 //! the port by a program with no entity of its own (`reservation`, on
 //! Linux and macOS, where it can do so beside the system's own AVB stack).
 //!
+//! Raw video, RVF (12), is sent and received line by line (`rvf`): a
+//! talker's 4:2:2 pictures split as TSLAN Basic Video splits them, and a
+//! stream's frames put back together picture by picture, each line in its
+//! place, with when its first and last lines are due.
+//!
 //! With `AVB_STREAM_TIMING` naming a file, each talker's thread writes
 //! there a line a second: how late it woke for its frames, how often it
 //! was already behind, how long building and sending them took, how late
@@ -38,6 +43,7 @@ pub mod realtime;
 pub mod recovered;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod reservation;
+pub mod rvf;
 pub mod talker;
 mod timing;
 
