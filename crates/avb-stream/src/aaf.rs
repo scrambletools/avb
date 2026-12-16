@@ -168,10 +168,21 @@ pub fn write_samples(samples: &[f32], layout: &Layout, out: &mut [u8]) {
                 slot.copy_from_slice(&value.to_be_bytes()[1..]);
             }
             _ => {
-                let value = (f64::from(clamped) * 2_147_483_647.0) as i32;
+                // A float holds 24 bits, so its samples go out in 24 or the bit depth if fewer, the rest zero (1722-2016 7.3.4; Basic Audio §1).
+                let depth = u32::from(layout.bit_depth.clamp(1, 24));
+                let full = f64::from((1u32 << (depth - 1)) - 1);
+                let value = ((f64::from(clamped) * full) as i32) << (32 - depth);
                 slot.copy_from_slice(&value.to_be_bytes());
             }
         }
+    }
+}
+
+/// The bits of a 32-bit sample below `layout`'s bit depth, which go out zero (1722-2016 7.3.4).
+fn unused_bits(layout: &Layout) -> i32 {
+    match layout.bit_depth {
+        1..32 => (1i32 << (32 - u32::from(layout.bit_depth))) - 1,
+        _ => 0,
     }
 }
 
@@ -198,17 +209,19 @@ pub fn read_samples(data: &[u8], layout: &Layout, out: &mut Vec<f32>) {
 }
 
 /// Writes `words`, interleaved samples as 32-bit words, as `layout`'s
-/// sample format into `out`: a 32-bit integer format's exactly, a
-/// narrower one's from their high bits, a float's scaled from the full
-/// range.
+/// sample format into `out`: a 32-bit integer format's exactly to its bit
+/// depth, the bits below zero, a narrower one's from their high bits, a
+/// float's scaled from the full range.
 pub fn write_words(words: &[i32], layout: &Layout, out: &mut [u8]) {
     let octets = layout.sample_octets();
+    let unused = unused_bits(layout);
     for (word, slot) in words.iter().zip(out.chunks_exact_mut(octets)) {
         match layout.sample_format {
             sample_format::FLOAT_32 => {
                 let value = (f64::from(*word) / 2_147_483_648.0) as f32;
                 slot.copy_from_slice(&value.to_be_bytes());
             }
+            sample_format::INT_32 => slot.copy_from_slice(&(word & !unused).to_be_bytes()),
             _ => slot.copy_from_slice(&word.to_be_bytes()[..octets]),
         }
     }
@@ -239,6 +252,24 @@ mod tests {
     use super::*;
 
     const AAF_48K_8CH_32: StreamFormat = StreamFormat(0x0205_0220_0200_6000);
+
+    /// The bits below the bit depth go out zero, and a float's below its 24 (1722-2016 7.3.4; Basic Audio §1).
+    #[test]
+    fn unused_sample_bits_are_zero() {
+        let mut layout = Layout::of(AAF_48K_8CH_32).unwrap();
+        let mut out = [0u8; 8];
+        write_samples(&[0.5, -0.25], &layout, &mut out);
+        assert_eq!((out[3], out[7]), (0, 0), "a float has 24 bits");
+        assert_eq!(&out[..3], &[0x3f, 0xff, 0xff]);
+        write_words(&[0x1234_5678, -1], &layout, &mut out);
+        assert_eq!(&out[..4], &[0x12, 0x34, 0x56, 0x78], "32 bits kept");
+        layout.bit_depth = 24;
+        write_words(&[0x1234_5678, -1], &layout, &mut out);
+        assert_eq!(out, [0x12, 0x34, 0x56, 0, 0xff, 0xff, 0xff, 0]);
+        layout.bit_depth = 16;
+        write_samples(&[0.5], &layout, &mut out);
+        assert_eq!(&out[..4], &[0x3f, 0xff, 0, 0]);
+    }
 
     #[test]
     fn the_bench_format_is_six_frames_of_eight_channels() {
