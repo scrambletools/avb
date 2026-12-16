@@ -1,6 +1,6 @@
 //! Stream formats (IEEE 1722-2016, Annex I; IEEE 1722.1-2021, 7.3.3):
 //! the 64-bit description of what a stream carries, decoded for the
-//! formats audio devices use and the compressed video cameras send, and
+//! formats audio devices use and the video cameras send, and
 //! whether a talker's stream suits a listener.
 
 use core::fmt;
@@ -613,6 +613,9 @@ impl fmt::Display for StreamFormat {
             }
             FormatKind::Cvf(Cvf::H264) => formatter.write_str("H.264"),
             FormatKind::Vendor => write!(formatter, "vendor format 0x{:016x}", self.0),
+            FormatKind::Other {
+                subtype: subtype::RVF,
+            } => self.raw_video(formatter),
             FormatKind::Other { subtype } => {
                 write!(
                     formatter,
@@ -620,6 +623,92 @@ impl fmt::Display for StreamFormat {
                     self.0
                 )
             }
+        }
+    }
+}
+
+impl StreamFormat {
+    /// Raw video written out (I.2.9), as "Raw video 320×240 progressive,
+    /// 4:2:2 8-bit BT.709, 30 fps", leaving out what a code does not name.
+    fn raw_video(self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let width = u16::from_be_bytes([self.octet(4), self.octet(5)]);
+        let height = u16::from_be_bytes([self.octet(6), self.octet(7)]);
+        formatter.write_str("Raw video")?;
+        if width > 0 && height > 0 {
+            write!(formatter, " {width}×{height}")?;
+        }
+        let flags = self.octet(1);
+        formatter.write_str(if flags & 0x10 != 0 {
+            " interlaced"
+        } else {
+            " progressive"
+        })?;
+        // Tables 41, 40 and 43 of IEEE 1722-2016.
+        let sampling = match self.octet(2) & 0x0f {
+            0x0 => "mono",
+            0x1 => "4:1:1",
+            0x2 => "4:2:0",
+            0x3 => "4:2:2",
+            0x4 => "4:4:4",
+            0x6 => "4:2:2:4",
+            0x7 => "4:4:4:4",
+            0x8..=0xb => "Bayer",
+            _ => "",
+        };
+        if !sampling.is_empty() {
+            write!(formatter, ", {sampling}")?;
+        }
+        match self.octet(2) >> 4 {
+            0x1 => formatter.write_str(" 8-bit")?,
+            0x2 => formatter.write_str(" 10-bit")?,
+            0x3 => formatter.write_str(" 12-bit")?,
+            0x4 => formatter.write_str(" 16-bit")?,
+            _ => {}
+        }
+        let colorspace = match flags & 0x0f {
+            0x1 => "YCbCr",
+            0x2 => "sRGB",
+            0x3 => "YCgCo",
+            0x4 => "gray",
+            0x5 => "XYZ",
+            0x6 => "YCM",
+            0x7 => "BT.601",
+            0x8 => "BT.709",
+            0x9 => "BT.2020",
+            _ => "",
+        };
+        if !colorspace.is_empty() {
+            write!(formatter, " {colorspace}")?;
+        }
+        // Table 42: frames a second by code.
+        let rate = match self.octet(3) {
+            0x01 => 1,
+            0x02 => 2,
+            0x03 => 5,
+            0x10 => 10,
+            0x11 => 15,
+            0x12 => 20,
+            0x13 => 24,
+            0x14 => 25,
+            0x15 => 30,
+            0x16 => 48,
+            0x17 => 50,
+            0x18 => 60,
+            0x19 => 72,
+            0x1a => 85,
+            0x30 => 100,
+            0x31 => 120,
+            0x32 => 150,
+            0x33 => 200,
+            0x34 => 240,
+            0x35 => 300,
+            _ => return Ok(()),
+        };
+        if flags & 0x20 != 0 {
+            let pulled = f64::from(rate) * 1000.0 / 1001.0;
+            write!(formatter, ", {pulled:.2} fps")
+        } else {
+            write!(formatter, ", {rate} fps")
         }
     }
 }
@@ -800,6 +889,20 @@ mod tests {
         assert_eq!(
             StreamFormat(0x8302_0100_0000_0000).kind(),
             FormatKind::Vendor
+        );
+        // Raw video: Basic Video's, an ESP32-P4 camera's, and one at
+        // 29.97 frames a second that names no sampling or colour space.
+        assert_eq!(
+            StreamFormat(0x0708_1315_0140_00f0).to_string(),
+            "Raw video 320×240 progressive, 4:2:2 8-bit BT.709, 30 fps"
+        );
+        assert_eq!(
+            StreamFormat(0x0701_1215_0140_00f0).to_string(),
+            "Raw video 320×240 progressive, 4:2:0 8-bit YCbCr, 30 fps"
+        );
+        assert_eq!(
+            StreamFormat(0x0730_0f15_0780_0438).to_string(),
+            "Raw video 1920×1080 interlaced, 29.97 fps"
         );
     }
 
