@@ -403,6 +403,12 @@ enum Request {
         index: u16,
         command: CommandId,
     },
+    /// An AEM command the caller lays out; its payload waits in
+    /// `aem_payloads`, and its answer in `aem_answers`.
+    AemForCaller {
+        command_type: AemCommandType,
+        command: CommandId,
+    },
     /// SET_CONTROL; the values wait in the controller's `control_values`.
     SetControl {
         index: u16,
@@ -557,6 +563,7 @@ impl Request {
             | Request::DisconnectTx { command, .. }
             | Request::SetMaxTransitTime { command, .. }
             | Request::ReadForCaller { command, .. }
+            | Request::AemForCaller { command, .. }
             | Request::SetLiteConfig { command, .. }
             | Request::SetWirelessConfig { command, .. }
             | Request::ReadMemoryForCaller { command }
@@ -661,6 +668,10 @@ pub struct Controller {
     mapping_changes: BTreeMap<CommandId, Vec<AudioMapping>>,
     /// The values of each SET_CONTROL waiting to go.
     control_values: BTreeMap<CommandId, Vec<u8>>,
+    /// The payload of each caller's own AEM command waiting to go.
+    aem_payloads: BTreeMap<CommandId, Vec<u8>>,
+    /// The answers to callers' own AEM commands, until taken.
+    aem_answers: BTreeMap<CommandId, Vec<u8>>,
     /// The octets read so far of each memory object being read, by entity
     /// and MEMORY_OBJECT index.
     memory_reads: BTreeMap<(EntityId, u16), Vec<u8>>,
@@ -705,6 +716,8 @@ impl Controller {
             cache: BTreeMap::new(),
             mapping_changes: BTreeMap::new(),
             control_values: BTreeMap::new(),
+            aem_payloads: BTreeMap::new(),
+            aem_answers: BTreeMap::new(),
             memory_reads: BTreeMap::new(),
             memory_asks: BTreeMap::new(),
             memory_answers: BTreeMap::new(),
@@ -1540,6 +1553,14 @@ impl Controller {
                 if aem.status().is_success() && aem.payload.len() >= 6 {
                     let operation_id = crate::avtp::read_u16(aem.payload, 4);
                     self.operation_ids.insert(command, operation_id);
+                }
+                self.events
+                    .push_back(Event::CommandFinished(command, aem_outcome(aem)));
+            }
+            Request::AemForCaller { command, .. } => {
+                self.aem_payloads.remove(&command);
+                if aem.status().is_success() {
+                    self.aem_answers.insert(command, aem.payload.to_vec());
                 }
                 self.events
                     .push_back(Event::CommandFinished(command, aem_outcome(aem)));
@@ -2945,6 +2966,17 @@ impl Controller {
                 sequence_id,
             )
             .encode(&mut out),
+            Request::AemForCaller {
+                command_type,
+                command,
+            } => aem::encode_command(
+                addressing,
+                command_type,
+                self.aem_payloads
+                    .get(&command)
+                    .map_or(&[][..], Vec::as_slice),
+                &mut out,
+            ),
             Request::SetControl { index, command } => aem::encode_set_control(
                 addressing,
                 index,
@@ -3651,6 +3683,42 @@ impl Controller {
         self.memory_answers.remove(&command)
     }
 
+    /// Sends an AEM command the controller has no call of its own for,
+    /// such as GET_VIDEO_MAP or a READ_DESCRIPTOR kept out of the model,
+    /// its `payload` laid out as IEEE 1722.1 7.4 gives it. Nothing it
+    /// answers goes into the model;
+    /// [`take_aem_answer`](Self::take_aem_answer) gives the response's
+    /// payload once it finishes [`Done`](Outcome::Done).
+    pub fn send_aem(
+        &mut self,
+        now: Instant,
+        entity_id: EntityId,
+        command_type: AemCommandType,
+        payload: &[u8],
+    ) -> CommandId {
+        let command = self.next_command();
+        self.aem_payloads.insert(command, payload.to_vec());
+        self.queue_command(
+            now,
+            entity_id,
+            command,
+            Request::AemForCaller {
+                command_type,
+                command,
+            },
+        );
+        if !self.entities.contains_key(&entity_id) {
+            self.aem_payloads.remove(&command);
+        }
+        command
+    }
+
+    /// The response payload of a [`send_aem`](Self::send_aem) command that
+    /// finished [`Done`](Outcome::Done), taken once.
+    pub fn take_aem_answer(&mut self, command: CommandId) -> Option<Vec<u8>> {
+        self.aem_answers.remove(&command)
+    }
+
     /// Starts an operation on a CONTROL or MEMORY_OBJECT
     /// (START_OPERATION, 7.4.53), such as erasing a memory object
     /// ([`MemoryObjectOperation`](crate::descriptor::MemoryObjectOperation)),
@@ -3810,6 +3878,7 @@ impl Controller {
     fn drop_command_data(&mut self, command: CommandId) {
         self.mapping_changes.remove(&command);
         self.control_values.remove(&command);
+        self.aem_payloads.remove(&command);
         self.memory_asks.remove(&command);
         self.operation_asks.remove(&command);
         self.memory_writes.remove(&command);
@@ -4357,6 +4426,7 @@ fn command_type_of(request: Request) -> AemCommandType {
         Request::SetClockSource { .. } => AemCommandType::SET_CLOCK_SOURCE,
         Request::SetConfiguration { .. } => AemCommandType::SET_CONFIGURATION,
         Request::SetControl { .. } => AemCommandType::SET_CONTROL,
+        Request::AemForCaller { command_type, .. } => command_type,
         Request::StartOperation { .. } => AemCommandType::START_OPERATION,
         Request::AbortOperation { .. } => AemCommandType::ABORT_OPERATION,
         Request::LockEntity { .. } => AemCommandType::LOCK_ENTITY,

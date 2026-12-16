@@ -39,6 +39,16 @@ fn command<'a>(
     }
 }
 
+/// Encodes an AEM command of any type with its `payload` as given.
+pub fn encode_command(
+    addressing: Addressing,
+    command_type: AemCommandType,
+    payload: &[u8],
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    command(addressing, command_type, payload).encode(out)
+}
+
 /// Encodes READ_DESCRIPTOR for a descriptor of `configuration` (ignored
 /// for ENTITY and CONFIGURATION, which the entity has once).
 pub fn encode_read_descriptor(

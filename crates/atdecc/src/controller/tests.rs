@@ -2081,6 +2081,52 @@ fn descriptors_are_read_on_request() {
     );
 }
 
+#[test]
+fn a_callers_own_aem_command_is_answered_and_leaves_the_model_alone() {
+    let (mut controller, mut entity) = enumerated();
+    events(&mut controller);
+    entity.rename(DescriptorType::STREAM_INPUT, 1, "Vocal");
+    let mut payload = [0; 8];
+    payload[4..6].copy_from_slice(&DescriptorType::STREAM_INPUT.0.to_be_bytes());
+    payload[6..8].copy_from_slice(&1u16.to_be_bytes());
+    let read = controller.send_aem(at(1), TALKER, AemCommandType::READ_DESCRIPTOR, &payload);
+    let video_map = controller.send_aem(
+        at(1),
+        TALKER,
+        AemCommandType::GET_VIDEO_MAP,
+        &[0, 15, 0, 2, 0, 0, 0, 0],
+    );
+    exchange(&mut controller, &mut entity, at(1));
+    assert_eq!(
+        finished(&mut controller),
+        [(read, Outcome::Done), (video_map, Outcome::Done)]
+    );
+    let answer = controller.take_aem_answer(read).unwrap();
+    assert_eq!(&answer[4..8], &payload[4..8]);
+    // The descriptor's object_name, after its type and index.
+    assert!(answer[8..72].starts_with(b"Vocal\0"));
+    assert_eq!(controller.take_aem_answer(read), None);
+    assert_eq!(
+        controller.take_aem_answer(video_map).unwrap(),
+        [0, 15, 0, 2, 0, 0, 0, 0]
+    );
+    assert_ne!(
+        controller
+            .model(TALKER)
+            .unwrap()
+            .name_of(DescriptorType::STREAM_INPUT, 1),
+        Some("Vocal")
+    );
+}
+
+#[test]
+fn a_callers_own_aem_command_to_no_entity_is_not_possible() {
+    let mut controller = controller();
+    let command = controller.send_aem(at(0), TALKER, AemCommandType::GET_VIDEO_MAP, &[0; 8]);
+    assert_eq!(finished(&mut controller), [(command, Outcome::NotPossible)]);
+    assert_eq!(controller.take_aem_answer(command), None);
+}
+
 fn lite_status() -> crate::lite::LiteStatus {
     use crate::lite::{FallbackReason, LiteFlags, PtpProfile};
     crate::lite::LiteStatus {
