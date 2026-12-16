@@ -10,8 +10,11 @@ const SPS: u8 = 7;
 const PPS: u8 = 8;
 const STAP_A: u8 = 24;
 const FU_A: u8 = 28;
+const FU_B: u8 = 29;
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
+
+use super::MAX_PICTURE;
 
 /// A picture taken whole from its frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +36,9 @@ pub struct Unit {
 /// first macroblock, as the one such a talker sends to start again. An
 /// IDR picture that comes without its sequence and picture parameter
 /// sets gets the last ones seen, as a talker that sends them once, as it
-/// starts, leaves one tuning in later without them.
+/// starts, leaves one tuning in later without them, but not after missing
+/// frames, which may have been its own. A change of picture time ends a
+/// picture whose last frame went missing, which is left out.
 #[derive(Debug, Default)]
 pub struct Depacketizer {
     unit: Vec<u8>,
@@ -53,6 +58,10 @@ pub struct Depacketizer {
     /// Frames went missing just before the picture being read, which
     /// is whole only if its first slice begins it.
     resumed: bool,
+    /// Frames went missing just before the picture being read.
+    after_gap: bool,
+    /// The picture time of the picture being read.
+    time: Option<u32>,
     last: Option<u8>,
     /// Pictures left out.
     pub dropped: u64,
@@ -70,14 +79,34 @@ impl Depacketizer {
     /// Takes a frame's payload, numbered `sequence`: the picture it ends,
     /// where `marker` says it does and it came whole.
     pub fn push(&mut self, sequence: u8, payload: &[u8], marker: bool) -> Option<Unit> {
+        self.push_timed(sequence, payload, marker, None)
+    }
+
+    /// As [`push`](Self::push), with the frame's picture time, its `h264_timestamp` or else its AVTP time.
+    pub fn push_timed(
+        &mut self,
+        sequence: u8,
+        payload: &[u8],
+        marker: bool,
+        time: Option<u32>,
+    ) -> Option<Unit> {
+        if let Some(time) = time {
+            if self.time.is_some_and(|current| current != time) && self.reading() {
+                self.damaged = true;
+                // Left out, as it lost its last frame.
+                let _ = self.finish();
+            }
+            self.time = Some(time);
+        }
         if let Some(last) = self.last
             && sequence != last.wrapping_add(1)
         {
-            if self.unit.is_empty() && self.fragment.is_none() && starts_unit(payload) {
+            if !self.reading() && starts_unit(payload) {
                 // Between pictures: those after the missing ones wait
                 // for an IDR picture, which this may be.
                 self.waiting = true;
                 self.resumed = true;
+                self.after_gap = true;
             } else {
                 self.damaged = true;
                 self.fragment = None;
@@ -85,10 +114,21 @@ impl Depacketizer {
         }
         self.last = Some(sequence);
         self.take(payload);
+        if self.unit.len() + self.fragment.as_ref().map_or(0, Vec::len) > MAX_PICTURE {
+            self.damaged = true;
+            self.unit.clear();
+            self.fragment = None;
+        }
         if !marker {
             return None;
         }
+        self.time = None;
         self.finish()
+    }
+
+    /// A picture is part read.
+    fn reading(&self) -> bool {
+        !self.unit.is_empty() || self.fragment.is_some() || self.damaged
     }
 
     fn take(&mut self, payload: &[u8]) {
@@ -169,13 +209,18 @@ impl Depacketizer {
 
     fn finish(&mut self) -> Option<Unit> {
         self.resumed = false;
+        let after_gap = std::mem::take(&mut self.after_gap);
         let idr = std::mem::take(&mut self.idr);
         let (has_sps, has_pps) = (
             std::mem::take(&mut self.has_sps),
             std::mem::take(&mut self.has_pps),
         );
         let mut data = std::mem::take(&mut self.unit);
-        let key = idr && (has_sps || self.sps.is_some()) && (has_pps || self.pps.is_some());
+        let key = if after_gap {
+            idr && has_sps && has_pps
+        } else {
+            idr && (has_sps || self.sps.is_some()) && (has_pps || self.pps.is_some())
+        };
         if key && !(has_sps && has_pps) {
             let mut sets = Vec::new();
             for (has, set) in [(has_sps, &self.sps), (has_pps, &self.pps)] {
@@ -193,7 +238,7 @@ impl Depacketizer {
             self.waiting = true;
         }
         if self.waiting && (damaged || !unit.key) {
-            if !unit.data.is_empty() {
+            if damaged || !unit.data.is_empty() {
                 self.dropped += 1;
             }
             return None;
@@ -240,6 +285,15 @@ pub fn nal_units(access_unit: &[u8]) -> Vec<&[u8]> {
         }
     }
     units
+}
+
+/// Whether a payload ends a NAL unit: a whole one, STAP-A, or the last FU-A or FU-B fragment.
+pub fn ends_nal_unit(payload: &[u8]) -> bool {
+    match payload.first().map(|indicator| indicator & 0x1f) {
+        Some(FU_A | FU_B) => payload.get(1).is_some_and(|header| header & 0x40 != 0),
+        Some(_) => true,
+        None => false,
+    }
 }
 
 /// Packs an access unit's NAL units into payloads of at most `room`
@@ -442,6 +496,68 @@ mod tests {
         }
         assert!(send(&mut depacketizer, &mut sequence, &payloads).is_some());
         assert_eq!(depacketizer.dropped, 2);
+    }
+
+    /// A picture whose last frame went missing ends when the picture time changes, and the IDR picture after it is kept.
+    #[test]
+    fn a_new_picture_time_ends_a_picture_missing_its_end() {
+        let idr = unit(&[&[0x67, 1], &[0x68, 2], &[0x65, 0x88, 3]]);
+        let p = unit(&[&[0x41, 0x9a, 4], &[0x41, 0x40, 5]]);
+        let mut depacketizer = Depacketizer::new();
+        let mut sequence = 0;
+        let mut send_at =
+            |depacketizer: &mut Depacketizer, payloads: &[Vec<u8>], time: u32, lose_last: bool| {
+                let mut out = None;
+                for (index, payload) in payloads.iter().enumerate() {
+                    let last = index + 1 == payloads.len();
+                    if !(last && lose_last) {
+                        out = depacketizer.push_timed(sequence, payload, last, Some(time));
+                    }
+                    sequence = sequence.wrapping_add(1);
+                }
+                out
+            };
+        assert!(send_at(&mut depacketizer, &packetize(&idr, 1400), 0, false).is_some());
+        assert_eq!(
+            send_at(&mut depacketizer, &packetize(&p, 1400), 3000, true),
+            None
+        );
+        let got = send_at(&mut depacketizer, &packetize(&idr, 1400), 6000, false).unwrap();
+        assert!(got.key);
+        assert_eq!(depacketizer.dropped, 1);
+    }
+
+    /// After missing frames, an IDR picture without its own parameter sets may have lost them, and is left out.
+    #[test]
+    fn an_idr_picture_after_a_gap_needs_its_own_parameter_sets() {
+        let first = unit(&[&[0x67, 1], &[0x68, 2], &[0x65, 0x88, 3]]);
+        let bare = unit(&[&[0x65, 0x88, 3]]);
+        let mut depacketizer = Depacketizer::new();
+        let mut sequence = 0;
+        assert!(send(&mut depacketizer, &mut sequence, &packetize(&first, 1400)).is_some());
+        sequence = sequence.wrapping_add(2);
+        assert_eq!(
+            send(&mut depacketizer, &mut sequence, &packetize(&bare, 1400)),
+            None
+        );
+        assert!(send(&mut depacketizer, &mut sequence, &packetize(&first, 1400)).is_some());
+    }
+
+    #[test]
+    fn a_picture_too_big_is_left_out() {
+        let mut depacketizer = Depacketizer::new();
+        let mut big = vec![0x65, 0x88];
+        big.resize(MAX_PICTURE + 10, 7);
+        let mut sequence = 0;
+        assert_eq!(
+            send(
+                &mut depacketizer,
+                &mut sequence,
+                &packetize(&unit(&[&[0x67, 1], &[0x68, 2], &big]), 1400)
+            ),
+            None
+        );
+        assert_eq!(depacketizer.dropped, 1);
     }
 
     #[test]

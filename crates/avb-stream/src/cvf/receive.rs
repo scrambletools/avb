@@ -14,6 +14,7 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use atdecc::stream_format::StreamFormat;
 use avb_net::MacAddress;
 use avb_net::stream::FrameReceiver;
 
@@ -57,9 +58,31 @@ impl Receiving {
         counts: Arc<Counts>,
         clock: MediaClock,
     ) -> io::Result<Self> {
+        Self::spawn(
+            interface,
+            destination,
+            Taking::new(stream_id, sink, counts, clock),
+        )
+    }
+
+    /// As [`start_with_clock`](Self::start_with_clock), taking only pictures of `format`, the stream's format.
+    pub fn start_with_format(
+        interface: &str,
+        stream_id: u64,
+        destination: MacAddress,
+        format: StreamFormat,
+        sink: SyncSender<Coded>,
+        counts: Arc<Counts>,
+        clock: MediaClock,
+    ) -> io::Result<Self> {
+        let mut taking = Taking::new(stream_id, sink, counts, clock);
+        taking.only_format(format);
+        Self::spawn(interface, destination, taking)
+    }
+
+    fn spawn(interface: &str, destination: MacAddress, mut taking: Taking) -> io::Result<Self> {
         let receiver = FrameReceiver::open(interface, cvf::SUBTYPE, &[destination])?;
         let stop = Arc::new(AtomicBool::new(false));
-        let mut taking = Taking::new(stream_id, sink, counts, clock);
         let stopping = stop.clone();
         let thread = std::thread::Builder::new()
             .name("avb-video".into())
@@ -104,6 +127,8 @@ pub struct Taking {
     h264: h264::Depacketizer,
     jpeg: jpeg::Depacketizer,
     last: Option<u8>,
+    /// The only codec taken, where the stream's format is known.
+    codec: Option<Codec>,
     /// The picture's presentation time, from its frames so far.
     timestamp: Option<u32>,
     /// A picture was skipped as the player had no room: the next to go
@@ -128,8 +153,20 @@ impl Taking {
             h264: h264::Depacketizer::new(),
             jpeg: jpeg::Depacketizer::new(),
             last: None,
+            codec: None,
             timestamp: None,
             resync: false,
+        }
+    }
+
+    /// Takes only pictures of `format`: its codec, and for MJPEG its picture size.
+    pub fn only_format(&mut self, format: StreamFormat) {
+        let Some(video) = cvf::video_format(format) else {
+            return;
+        };
+        self.codec = Some(video.codec);
+        if let Some((width, height)) = video.size {
+            self.jpeg.only_size(width, height);
         }
     }
 
@@ -138,7 +175,7 @@ impl Taking {
         let Some(pdu) = cvf::avtpdu(frame).and_then(cvf::parse) else {
             return true;
         };
-        if pdu.stream_id != self.stream_id {
+        if pdu.stream_id != self.stream_id || self.codec.is_some_and(|codec| codec != pdu.codec) {
             return true;
         }
         let counts = &self.counts;
@@ -151,15 +188,19 @@ impl Taking {
             }
         }
         self.last = Some(pdu.sequence);
-        // H.264's presentation time where it gives one, else the
-        // picture's AVTP time, which MJPEG's frames carry alone.
-        if let Some(timestamp) = pdu.h264_timestamp.or(pdu.timestamp) {
+        // The presentation time is the AVTP time alone, as `h264_timestamp` is RFC 6184's 90 kHz clock.
+        if let Some(timestamp) = pdu.timestamp {
             self.timestamp = Some(timestamp);
         }
         let picture = match pdu.codec {
             Codec::H264 => self
                 .h264
-                .push(pdu.sequence, pdu.payload, pdu.marker)
+                .push_timed(
+                    pdu.sequence,
+                    pdu.payload,
+                    pdu.marker,
+                    pdu.h264_timestamp.or(pdu.timestamp),
+                )
                 .map(|unit| (unit.data, unit.key)),
             Codec::Mjpeg => self
                 .jpeg
@@ -283,5 +324,55 @@ mod tests {
         assert_eq!(counts.read(), [8, 1, 5, 1, 0, 2]);
         drop(pictures);
         assert!(!taking.frame(&frame(9, &idr, true, STREAM)));
+    }
+
+    /// The presentation time comes from the AVTP time, not a 90 kHz `h264_timestamp`.
+    #[test]
+    fn the_avtp_time_times_the_picture() {
+        let (sink, pictures) = std::sync::mpsc::sync_channel(4);
+        let counts = Arc::new(Counts::default());
+        let mut taking = Taking::new(STREAM, sink, counts, MediaClock::monotonic());
+        let mut avtpdu = Vec::new();
+        for (sequence, (payload, marker)) in [
+            (&[0x67u8, 1][..], false),
+            (&[0x68, 2], false),
+            (&[0x65, 0x88, 3], true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cvf::build(
+                &mut avtpdu,
+                &Pdu {
+                    stream_id: STREAM,
+                    sequence: sequence as u8,
+                    timestamp: marker.then_some(5000),
+                    h264_timestamp: Some(90_000),
+                    codec: Codec::H264,
+                    marker,
+                    payload,
+                },
+            );
+            let mut frame = vec![0x91, 0xe0, 0xf0, 0, 0x12, 1, 0, 1, 2, 3, 4, 5, 0x22, 0xf0];
+            frame.extend_from_slice(&avtpdu);
+            assert!(taking.frame(&frame));
+            if !marker {
+                assert_eq!(taking.timestamp, None);
+            }
+        }
+        assert!(pictures.try_recv().unwrap().key);
+    }
+
+    /// A stream bound as MJPEG takes no H.264 frames.
+    #[test]
+    fn frames_of_another_codec_are_ignored() {
+        let (sink, pictures) = std::sync::mpsc::sync_channel(4);
+        let counts = Arc::new(Counts::default());
+        let mut taking = Taking::new(STREAM, sink, counts.clone(), MediaClock::monotonic());
+        taking.only_format(cvf::mjpeg_format(1, 1280, 720));
+        assert!(taking.frame(&frame(0, &[0x67, 1], false, STREAM)));
+        assert!(taking.frame(&frame(1, &[0x65, 0x88, 3], true, STREAM)));
+        assert!(pictures.try_recv().is_err());
+        assert_eq!(counts.read()[0], 0);
     }
 }

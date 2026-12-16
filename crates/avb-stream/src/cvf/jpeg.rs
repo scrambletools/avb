@@ -7,6 +7,11 @@
 /// The quality that says the tables come in the first fragment.
 const TABLES_GIVEN: u8 = 128;
 
+/// The highest quality that says the suggested tables are scaled.
+const QUALITY_MAX: u8 = 99;
+
+use super::MAX_PICTURE;
+
 /// RFC 2435's types with restart markers have 64 added.
 const RESTARTS: u8 = 64;
 
@@ -111,6 +116,8 @@ struct Picture {
 #[derive(Debug, Default)]
 pub struct Depacketizer {
     picture: Option<Picture>,
+    /// The only picture size taken, in pixels, where one is set.
+    size: Option<(u16, u16)>,
     /// The tables of each quality from 128 to 254, as they came once.
     known: Vec<Option<Vec<u8>>>,
     last: Option<u8>,
@@ -124,6 +131,11 @@ impl Depacketizer {
             known: vec![None; 127],
             ..Self::default()
         }
+    }
+
+    /// Leaves out pictures of any size but `width` by `height` pixels, as a listener that lists only that one.
+    pub fn only_size(&mut self, width: u32, height: u32) {
+        self.size = u16::try_from(width).ok().zip(u16::try_from(height).ok());
     }
 
     /// Takes a frame's payload, numbered `sequence`: the picture it ends,
@@ -169,10 +181,19 @@ impl Depacketizer {
         if kind > 1 {
             return None;
         }
+        // 0 and 100 to 127 are reserved.
+        if quality == 0 || (QUALITY_MAX + 1..TABLES_GIVEN).contains(&quality) {
+            return None;
+        }
         if offset == 0 {
             if self.picture.take().is_some() {
                 // The last picture's end went missing.
                 self.dropped += 1;
+            }
+            let size = (u16::from(width) * 8, u16::from(height) * 8);
+            if self.size.is_some_and(|only| only != size) {
+                self.dropped += 1;
+                return Some(());
             }
             let tables = if quality >= TABLES_GIVEN {
                 let given = rest.get(..4)?;
@@ -216,7 +237,9 @@ impl Depacketizer {
             self.picture = Some(picture);
         }
         let picture = self.picture.as_mut()?;
-        if picture.data.len() - picture.scan != offset {
+        if picture.data.len() - picture.scan != offset
+            || picture.data.len() + rest.len() > MAX_PICTURE
+        {
             self.picture = None;
             self.dropped += 1;
             return Some(());
@@ -289,7 +312,8 @@ pub struct Parts<'a> {
 
 /// Reads a JPEG made with JPEG's suggested Huffman tables and three
 /// components, luminance at 2 by 1 or 2 by 2 and each chrominance at 1
-/// by 1: what RFC 2435 can send.
+/// by 1, its own quantization tables, no restart markers, and a size in
+/// whole blocks of eight up to 2040: what RFC 2435 can send as type 0 or 1.
 pub fn parts(jpeg: &[u8]) -> Option<Parts<'_>> {
     if jpeg.get(..2)? != [0xff, SOI] {
         return None;
@@ -342,8 +366,15 @@ pub fn parts(jpeg: &[u8]) -> Option<Parts<'_>> {
                     return None;
                 }
             }
-            DRI => parts.restart_interval = u16::from_be_bytes([*body.first()?, *body.get(1)?]),
+            // Types 64 and 65 carry restart markers, which Basic Video's talkers leave out.
+            DRI if u16::from_be_bytes([*body.first()?, *body.get(1)?]) > 0 => return None,
+            DHT if !suggested_huffman(body) => return None,
             SOS => {
+                let carried =
+                    |pixels: u16| pixels > 0 && pixels <= 2040 && pixels.is_multiple_of(8);
+                if tables == 0 || !carried(parts.width) || !carried(parts.height) {
+                    return None;
+                }
                 let start = at + 2 + length;
                 let mut end = jpeg.len();
                 if jpeg.ends_with(&[0xff, EOI]) {
@@ -357,6 +388,25 @@ pub fn parts(jpeg: &[u8]) -> Option<Parts<'_>> {
         }
         at += 2 + length;
     }
+}
+
+/// A DHT segment's tables are JPEG's suggested ones (T.81, K.3), each where its class and number put it.
+fn suggested_huffman(mut body: &[u8]) -> bool {
+    while let Some((&id, rest)) = body.split_first() {
+        let (counts, values): (&[u8; 16], &[u8]) = match id {
+            0x00 => (&DC_COUNTS[0], &DC_VALUES),
+            0x01 => (&DC_COUNTS[1], &DC_VALUES),
+            0x10 => (&AC_COUNTS[0], &AC_VALUES[0]),
+            0x11 => (&AC_COUNTS[1], &AC_VALUES[1]),
+            _ => return false,
+        };
+        let used: usize = counts.iter().map(|&count| usize::from(count)).sum();
+        if rest.get(..16) != Some(counts) || rest.get(16..16 + used) != Some(&values[..used]) {
+            return false;
+        }
+        body = &rest[16 + used..];
+    }
+    true
 }
 
 /// Packs a JPEG into RFC 2435 payloads of at most `room` octets, its
@@ -476,5 +526,68 @@ mod tests {
             got = depacketizer.push(20 + index as u8, payload, index + 1 == payloads.len());
         }
         assert_eq!(got, Some(jpeg));
+    }
+
+    fn picture(width: u16, height: u16, restart_interval: u16) -> Vec<u8> {
+        let mut picture = Picture {
+            kind: 1,
+            width,
+            height,
+            restart_interval,
+            tables: scaled_tables(75),
+            data: Vec::new(),
+            scan: 0,
+        };
+        headers(&mut picture);
+        picture.data.extend_from_slice(&[1, 2, 3, 0xff, EOI]);
+        picture.data
+    }
+
+    /// Restart markers, other Huffman tables, no quantization tables, and sizes off the 8-pixel grid are not sent.
+    #[test]
+    fn only_what_basic_video_sends_is_read() {
+        assert!(parts(&picture(1280, 720, 0)).is_some());
+        assert_eq!(parts(&picture(1280, 720, 4)), None);
+        assert_eq!(parts(&picture(1276, 720, 0)), None);
+        assert_eq!(parts(&picture(2048, 1080, 0)), None);
+        let mut other = picture(1280, 720, 0);
+        let dht = other
+            .windows(2)
+            .position(|pair| pair == [0xff, DHT])
+            .unwrap();
+        other[dht + 6] ^= 1;
+        assert_eq!(parts(&other), None);
+        let mut bare = picture(1280, 720, 0);
+        let dqt = bare
+            .windows(2)
+            .position(|pair| pair == [0xff, DQT])
+            .unwrap();
+        bare.drain(dqt..dqt + 2 + 2 + 130);
+        assert_eq!(
+            bare.windows(2).position(|pair| pair == [0xff, SOF0]),
+            Some(dqt)
+        );
+        assert_eq!(parts(&bare), None);
+    }
+
+    /// Reserved qualities, and sizes a listener does not list, are left out.
+    #[test]
+    fn reserved_qualities_and_unlisted_sizes_are_left_out() {
+        let payloads = packetize(&picture(320, 240, 0), 1400).unwrap();
+        assert_eq!(payloads.len(), 1);
+        let mut depacketizer = Depacketizer::new();
+        for quality in [0, 100, 127] {
+            let mut payload = payloads[0].clone();
+            payload[5] = quality;
+            assert_eq!(depacketizer.push(0, &payload, true), None);
+        }
+        let mut payload = payloads[0].clone();
+        payload[5] = 99;
+        payload.drain(8..8 + 4 + 128);
+        assert!(depacketizer.push(1, &payload, true).is_some());
+        depacketizer.only_size(1280, 720);
+        assert_eq!(depacketizer.push(2, &payloads[0], true), None);
+        depacketizer.only_size(320, 240);
+        assert!(depacketizer.push(3, &payloads[0], true).is_some());
     }
 }

@@ -34,6 +34,12 @@ const HEADER: usize = 24;
 /// Octets of H.264's `h264_timestamp`, at the payload's start.
 const H264_HEADER: usize = 4;
 
+/// The rate of H.264's `h264_timestamp`, RFC 6184's 90 kHz clock.
+pub const H264_CLOCK_HERTZ: u32 = 90_000;
+
+/// The most octets a picture put back together may take.
+pub(crate) const MAX_PICTURE: usize = 4 << 20;
+
 /// The Ethernet type of AVTP, and of a VLAN tag.
 const ETHERTYPE_AVTP: u16 = 0x22f0;
 const ETHERTYPE_VLAN: u16 = 0x8100;
@@ -104,7 +110,7 @@ pub fn h264_format() -> StreamFormat {
 
 /// The stream format of progressive MJPEG of RFC 2435's `kind` (0 for
 /// 4:2:2, 1 for 4:2:0) at `width` by `height` pixels, each a multiple
-/// of eight up to 2040.
+/// of eight up to 2040; [`try_mjpeg_format`] refuses other sizes.
 pub fn mjpeg_format(kind: u8, width: u32, height: u32) -> StreamFormat {
     let blocks = |pixels: u32| u8::try_from(pixels / 8).unwrap_or(u8::MAX);
     StreamFormat(u64::from_be_bytes([
@@ -119,6 +125,25 @@ pub fn mjpeg_format(kind: u8, width: u32, height: u32) -> StreamFormat {
     ]))
 }
 
+/// As [`mjpeg_format`], or none where RFC 2435 cannot carry the type or size.
+pub fn try_mjpeg_format(kind: u8, width: u32, height: u32) -> Option<StreamFormat> {
+    let carried = |pixels: u32| pixels > 0 && pixels <= 2040 && pixels.is_multiple_of(8);
+    (kind <= 1 && carried(width) && carried(height)).then(|| mjpeg_format(kind, width, height))
+}
+
+/// RFC 6184's 90 kHz `h264_timestamp` of a picture captured at `nanoseconds` on any clock.
+pub fn h264_timestamp(nanoseconds: u64) -> u32 {
+    (u128::from(nanoseconds) * u128::from(H264_CLOCK_HERTZ) / 1_000_000_000) as u32
+}
+
+/// Whether a talker sets `tv` and the presentation time in the frame carrying `payload`: MJPEG's last frame of a picture, and each H.264 frame that ends a NAL unit (IEEE 1722-2016 §8.4.2.2, §8.5.2.2).
+pub fn carries_time(codec: Codec, payload: &[u8], marker: bool) -> bool {
+    match codec {
+        Codec::Mjpeg => marker,
+        Codec::H264 => h264::ends_nal_unit(payload),
+    }
+}
+
 /// A compressed video frame's header and payload, as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pdu<'a> {
@@ -127,8 +152,8 @@ pub struct Pdu<'a> {
     /// `avtp_timestamp`, where `tv` says it is valid: the low 32 bits of
     /// gPTP time in nanoseconds at which the picture is due.
     pub timestamp: Option<u32>,
-    /// H.264's `h264_timestamp`, where `ptv` says it is valid: when the
-    /// picture shows, as `timestamp` is when it is decoded.
+    /// H.264's `h264_timestamp`, where `ptv` says it is valid: RFC 6184's
+    /// 90 kHz timestamp, the same in each frame of a picture.
     pub h264_timestamp: Option<u32>,
     pub codec: Codec,
     /// The `M` bit: the last frame of a picture.
@@ -291,6 +316,11 @@ mod tests {
         );
         let mjpeg = StreamFormat(0x0302_0080_0001_f087);
         assert_eq!(mjpeg, mjpeg_format(1, 1920, 1080));
+        assert_eq!(try_mjpeg_format(1, 1920, 1080), Some(mjpeg));
+        // 2160p, a size off the 8-pixel grid and type 64 are none RFC 2435 carries.
+        assert_eq!(try_mjpeg_format(1, 3840, 2160), None);
+        assert_eq!(try_mjpeg_format(1, 1366, 768), None);
+        assert_eq!(try_mjpeg_format(64, 1280, 720), None);
         assert_eq!(
             video_format(mjpeg),
             Some(VideoFormat {
@@ -341,6 +371,44 @@ mod tests {
         // Shorter than it says.
         out.pop();
         assert_eq!(parse(&out), None);
+    }
+
+    #[test]
+    fn only_frames_that_end_a_picture_or_nal_unit_carry_time() {
+        assert!(carries_time(Codec::Mjpeg, &[0; 8], true));
+        assert!(!carries_time(Codec::Mjpeg, &[0; 8], false));
+        assert!(
+            carries_time(Codec::H264, &[0x65, 1, 2], false),
+            "a whole NAL unit"
+        );
+        assert!(
+            carries_time(Codec::H264, &[0x18, 0, 2, 0x67, 0], false),
+            "STAP-A"
+        );
+        assert!(
+            !carries_time(Codec::H264, &[0x7c, 0x85, 1], false),
+            "FU-A start"
+        );
+        assert!(
+            !carries_time(Codec::H264, &[0x7c, 0x05, 1], false),
+            "FU-A middle"
+        );
+        assert!(
+            carries_time(Codec::H264, &[0x7c, 0x45, 1], true),
+            "FU-A end"
+        );
+    }
+
+    #[test]
+    fn h264_timestamps_count_at_90_khz() {
+        assert_eq!(h264_timestamp(0), 0);
+        assert_eq!(h264_timestamp(1_000_000_000), 90_000);
+        assert_eq!(h264_timestamp(33_366_667), 3003);
+        // It wraps as RTP's does.
+        assert_eq!(
+            h264_timestamp((1 << 32) * 1_000_000_000 / 90_000 + 11_112),
+            1
+        );
     }
 
     #[test]
