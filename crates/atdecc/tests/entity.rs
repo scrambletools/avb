@@ -1168,6 +1168,165 @@ fn a_video_input_takes_video_and_has_no_audio_port() {
     assert_eq!(video.formats().collect::<Vec<_>>(), [H264, MJPEG_640_480]);
 }
 
+/// Sends `entity` an AEM command from the first controller and takes its answer: status and payload.
+fn ask(
+    entity: &mut Entity,
+    command_type: atdecc::aecp::AemCommandType,
+    payload: &[u8],
+) -> (AemStatus, Vec<u8>) {
+    let command = atdecc::aecp::AemPdu {
+        header: AecpHeader {
+            message_type: AecpMessageType::AEM_COMMAND,
+            status: 0,
+            target_entity_id: TALKER,
+            controller_entity_id: EntityId(0x0200_00ff_fe00_0001),
+            sequence_id: 7,
+        },
+        unsolicited: false,
+        controller_request: false,
+        command_type,
+        payload,
+    };
+    let mut out = [0; 1500];
+    let length = command.encode(&mut out).unwrap();
+    entity.handle_frame(Instant::ZERO, CONTROLLER_MAC, &out[..length]);
+    let (_, bytes) = entity.poll_transmit().expect("an answer");
+    let response = atdecc::aecp::AemPdu::decode(&bytes).unwrap();
+    (response.status(), response.payload.to_vec())
+}
+
+/// A video output carrying MJPEG and H.264 has a VIDEO_UNIT, a stream port after the audio one, a cluster for each codec, and GET_VIDEO_MAP naming the one in use.
+#[test]
+fn a_video_output_is_described_by_its_clusters() {
+    use atdecc::aecp::AemCommandType;
+    use atdecc::entity::{VideoCluster, VideoClusterFormat};
+
+    const H264: StreamFormat = StreamFormat(0x0302_0100_0000_0000);
+    const MJPEG_720P: StreamFormat = StreamFormat(0x0302_0080_0001_a05a);
+    let mut model = model(TALKER, "Talker", true);
+    model.outputs.push(StreamModel {
+        name: "Camera".into(),
+        formats: vec![MJPEG_720P, H264],
+        current_format: MJPEG_720P,
+        channels: 0,
+    });
+    let mut talker = Entity::new(
+        model,
+        &[
+            (StreamId(1), MacAddress([0x91, 0xe0, 0xf0, 0, 0, 1])),
+            (StreamId(2), MacAddress([0x91, 0xe0, 0xf0, 0, 0, 2])),
+        ],
+    );
+    let mjpeg = VideoCluster::new(
+        VideoClusterFormat::MJPEG,
+        vec![(1280, 720)],
+        vec![30],
+        40_000_000,
+    );
+    let h264 = VideoCluster::new(
+        VideoClusterFormat::H264,
+        vec![(1920, 1080), (1280, 720)],
+        vec![30],
+        60_000_000,
+    );
+    talker.set_video_clusters(false, 1, vec![mjpeg, h264]);
+    let read = |talker: &mut Entity, kind: DescriptorType, index: u16| {
+        let mut payload = vec![0, 0, 0, 0];
+        payload.extend_from_slice(&kind.0.to_be_bytes());
+        payload.extend_from_slice(&index.to_be_bytes());
+        let (status, answer) = ask(talker, AemCommandType::READ_DESCRIPTOR, &payload);
+        (
+            status,
+            answer.get(4..).map(<[u8]>::to_vec).unwrap_or_default(),
+        )
+    };
+    let u16_at = |octets: &[u8], at: usize| u16::from_be_bytes([octets[at], octets[at + 1]]);
+    let (status, configuration) = read(&mut talker, DescriptorType::CONFIGURATION, 0);
+    assert_eq!(status, AemStatus::SUCCESS);
+    assert_eq!(
+        (
+            u16_at(&configuration, 74 + 4),
+            u16_at(&configuration, 76 + 4)
+        ),
+        (DescriptorType::VIDEO_UNIT.0, 1)
+    );
+    let (_, unit) = read(&mut talker, DescriptorType::VIDEO_UNIT, 0);
+    // No input ports; one output port, after the audio output's.
+    assert_eq!(
+        (u16_at(&unit, 72), u16_at(&unit, 76), u16_at(&unit, 78)),
+        (0, 1, 1)
+    );
+    let (status, port) = read(&mut talker, DescriptorType::STREAM_PORT_OUTPUT, 1);
+    assert_eq!(status, AemStatus::SUCCESS);
+    // Two clusters from 0, no map.
+    assert_eq!(
+        (u16_at(&port, 12), u16_at(&port, 14), u16_at(&port, 16)),
+        (2, 0, 0)
+    );
+    let (status, cluster) = read(&mut talker, DescriptorType::VIDEO_CLUSTER, 1);
+    assert_eq!(status, AemStatus::SUCCESS);
+    assert_eq!(cluster[84], 0x05);
+    assert_eq!(
+        read(&mut talker, DescriptorType::VIDEO_CLUSTER, 2).0,
+        AemStatus::NO_SUCH_DESCRIPTOR
+    );
+    assert_eq!(
+        read(&mut talker, DescriptorType::VIDEO_MAP, 0).0,
+        AemStatus::NO_SUCH_DESCRIPTOR
+    );
+
+    let cluster_1 = [0x00, 0x15, 0, 1];
+    let (status, rate) = ask(&mut talker, AemCommandType::GET_SAMPLING_RATE, &cluster_1);
+    assert_eq!(
+        (status, &rate[4..8]),
+        (AemStatus::SUCCESS, &30u32.to_be_bytes()[..])
+    );
+    let (status, format) = ask(&mut talker, AemCommandType::GET_VIDEO_FORMAT, &cluster_1);
+    assert_eq!(status, AemStatus::SUCCESS);
+    assert_eq!(
+        &format[4..],
+        &[0, 0, 0, 0, 1, 1, 0x01, 0x03, 0x07, 0x80, 0x04, 0x38]
+    );
+    // H.264 at 720p, as a controller sets it.
+    let mut set = cluster_1.to_vec();
+    set.extend_from_slice(&[0, 0, 0, 0, 1, 1, 0x01, 0x03, 0x05, 0x00, 0x02, 0xd0]);
+    let (status, format) = ask(&mut talker, AemCommandType::SET_VIDEO_FORMAT, &set);
+    assert_eq!(
+        (status, &format[12..]),
+        (AemStatus::SUCCESS, &[0x05, 0x00, 0x02, 0xd0][..])
+    );
+    let change = talker.take_video_change().expect("the change");
+    assert_eq!(
+        (change.stream, change.format, change.size),
+        (1, VideoClusterFormat::H264, (1280, 720))
+    );
+    assert_eq!(talker.video_clusters(false, 1)[1].current_size, (1280, 720));
+    // A size it does not offer.
+    set[12..].copy_from_slice(&[0x02, 0x80, 0x01, 0xe0]);
+    assert_eq!(
+        ask(&mut talker, AemCommandType::SET_VIDEO_FORMAT, &set).0,
+        AemStatus::BAD_ARGUMENTS
+    );
+    // The map names MJPEG's cluster, the current format's.
+    let (status, map) = ask(
+        &mut talker,
+        AemCommandType::GET_VIDEO_MAP,
+        &[0x00, 0x0f, 0, 1, 0, 0, 0, 0],
+    );
+    assert_eq!(status, AemStatus::SUCCESS);
+    assert_eq!(&map[6..], &[0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    // The audio output's port is still the audio one.
+    assert_eq!(
+        ask(
+            &mut talker,
+            AemCommandType::GET_VIDEO_MAP,
+            &[0x00, 0x0f, 0, 0, 0, 0, 0, 0]
+        )
+        .0,
+        AemStatus::NO_SUCH_DESCRIPTOR
+    );
+}
+
 /// A talker whose streams change takes over from itself: the controller
 /// reads its new model without it ever going offline or restarting.
 #[test]
@@ -2554,4 +2713,155 @@ fn an_image_too_long_for_the_object_is_not_sent() {
     drive(&mut network, &mut upload, 100);
     assert!(!network.talker.uploading());
     assert!(let_go(&mut network, object.index));
+}
+
+/// AAF at 48 kHz, 2 channels of 32-bit, 6 samples a frame.
+const AAF_48K_2CH: StreamFormat = StreamFormat(0x0205_0220_0080_6000);
+
+/// A mapping as ADD_AUDIO_MAPPINGS and REMOVE_AUDIO_MAPPINGS carry it, on stream port input 0.
+fn mapping(stream_channel: u16, cluster_offset: u16) -> Vec<u8> {
+    let mut payload = vec![0x00, 0x0e, 0, 0, 0, 1, 0, 0];
+    for field in [0, stream_channel, cluster_offset, 0] {
+        payload.extend_from_slice(&field.to_be_bytes());
+    }
+    payload
+}
+
+/// GET_SAMPLING_RATE and GET_CLOCK_SOURCE carry the descriptor alone (1722.1-2021, 7.4.22 and 7.4.23), and every answer has what is current.
+#[test]
+fn a_standard_get_sampling_rate_and_clock_source_are_answered() {
+    use atdecc::aecp::AemCommandType;
+
+    let mut entity = Entity::new(model(TALKER, "Talker", true), &[(STREAM, DESTINATION)]);
+    entity.start(Instant::ZERO);
+    let (status, rate) = ask(
+        &mut entity,
+        AemCommandType::GET_SAMPLING_RATE,
+        &[0, 2, 0, 0],
+    );
+    assert_eq!(
+        (status, rate),
+        (AemStatus::SUCCESS, vec![0, 2, 0, 0, 0, 0, 0xbb, 0x80])
+    );
+    let (status, rate) = ask(
+        &mut entity,
+        AemCommandType::SET_SAMPLING_RATE,
+        &[0, 2, 0, 0, 0, 0, 0xac, 0x44],
+    );
+    assert_eq!(status, AemStatus::BAD_ARGUMENTS, "44.1 kHz isn't listed");
+    assert_eq!(&rate[4..], &48_000u32.to_be_bytes(), "the current rate");
+    let (status, _) = ask(
+        &mut entity,
+        AemCommandType::GET_SAMPLING_RATE,
+        &[0, 2, 0, 1],
+    );
+    assert_eq!(status, AemStatus::NO_SUCH_DESCRIPTOR, "one audio unit");
+    let (status, source) = ask(
+        &mut entity,
+        AemCommandType::GET_CLOCK_SOURCE,
+        &[0, 0x24, 0, 0],
+    );
+    assert_eq!((status, source.len()), (AemStatus::SUCCESS, 8));
+}
+
+/// A rate change would move a bound input from under its talker, so it waits (Basic Audio §5).
+#[test]
+fn the_rate_stays_while_a_stream_runs() {
+    use atdecc::aecp::AemCommandType;
+
+    const AAF_96K_8CH: StreamFormat = StreamFormat(0x0207_0220_0200_c000);
+    let mut model = model(TALKER, "Listener", false);
+    model.sampling_rates = vec![48_000, 96_000];
+    model.inputs[0].formats = vec![AAF_48K_8CH, AAF_96K_8CH];
+    let mut entity = Entity::new(model, &[]);
+    entity.start(Instant::ZERO);
+    entity.restore_binding(
+        Instant::ZERO,
+        0,
+        atdecc::entity::InputBinding {
+            talker: LISTENER,
+            talker_unique_id: 0,
+            controller: EntityId(0x0200_00ff_fe00_0001),
+            flags: atdecc::AcmpFlags::empty(),
+        },
+    );
+    while entity.poll_transmit().is_some() {}
+    let (status, rate) = ask(
+        &mut entity,
+        AemCommandType::SET_SAMPLING_RATE,
+        &[0, 2, 0, 0, 0, 1, 0x77, 0x00],
+    );
+    assert_eq!(status, AemStatus::STREAM_IS_RUNNING);
+    assert_eq!(&rate[4..], &48_000u32.to_be_bytes());
+    assert_eq!(entity.model().inputs[0].current_format, AAF_48K_8CH);
+}
+
+/// An input's mappings name the channels its current format carries, whatever its clusters (Basic Audio §5).
+#[test]
+fn mappings_keep_to_the_channels_the_format_carries() {
+    use atdecc::aecp::AemCommandType;
+
+    // Eight clusters, the stream in two channels: channel 5 isn't carried.
+    let mut model = model(TALKER, "Listener", false);
+    model.inputs[0].formats = vec![AAF_48K_8CH, AAF_48K_2CH];
+    model.inputs[0].current_format = AAF_48K_2CH;
+    let mut entity = Entity::new(model, &[]);
+    entity.start(Instant::ZERO);
+    while entity.poll_transmit().is_some() {}
+    let (status, _) = ask(
+        &mut entity,
+        AemCommandType::REMOVE_AUDIO_MAPPINGS,
+        &mapping(5, 5),
+    );
+    assert_eq!(status, AemStatus::SUCCESS, "one it doesn't carry may go");
+    let (status, _) = ask(
+        &mut entity,
+        AemCommandType::ADD_AUDIO_MAPPINGS,
+        &mapping(5, 5),
+    );
+    assert_eq!(status, AemStatus::BAD_ARGUMENTS);
+    // Two clusters, the stream in eight channels: channel 5 is.
+    let mut model = model_of_two_clusters();
+    model.inputs[0].current_format = AAF_48K_8CH;
+    let mut entity = Entity::new(model, &[]);
+    entity.start(Instant::ZERO);
+    while entity.poll_transmit().is_some() {}
+    let (status, _) = ask(
+        &mut entity,
+        AemCommandType::REMOVE_AUDIO_MAPPINGS,
+        &mapping(1, 1),
+    );
+    assert_eq!(status, AemStatus::SUCCESS);
+    let (status, _) = ask(
+        &mut entity,
+        AemCommandType::ADD_AUDIO_MAPPINGS,
+        &mapping(5, 1),
+    );
+    assert_eq!(status, AemStatus::SUCCESS);
+}
+
+fn model_of_two_clusters() -> EndpointModel {
+    let mut model = model(TALKER, "Listener", false);
+    model.inputs[0].channels = 2;
+    model
+}
+
+/// Each audio cluster states its stream's path latency, an output's as the unit's own signal.
+#[test]
+fn audio_clusters_state_their_latency() {
+    use atdecc::aecp::AemCommandType;
+
+    let mut entity = Entity::new(model(TALKER, "Talker", true), &[(STREAM, DESTINATION)]);
+    entity.start(Instant::ZERO);
+    entity.set_audio_latency(false, 0, 2_500_000);
+    let (status, cluster) = ask(
+        &mut entity,
+        AemCommandType::READ_DESCRIPTOR,
+        &[0, 0, 0, 0, 0x00, 0x14, 0, 0],
+    );
+    assert_eq!(status, AemStatus::SUCCESS);
+    let u16_at = |at: usize| u16::from_be_bytes([cluster[4 + at], cluster[5 + at]]);
+    let u32_at = |at: usize| u32::from_be_bytes(cluster[4 + at..8 + at].try_into().unwrap());
+    assert_eq!(u16_at(70), 0x0002, "signal_type: AUDIO_UNIT");
+    assert_eq!((u32_at(76), u32_at(80)), (2_500_000, 2_500_000));
 }

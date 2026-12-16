@@ -11,6 +11,7 @@
 //! keeps those); a media clock stream, CRF, has none. The clock sources are the internal clock, then the stream inputs
 //! the model offers as clock sources.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -392,7 +393,7 @@ impl EndpointModel {
         index: u16,
         entity: &EntityState,
     ) -> Option<Vec<u8>> {
-        self.descriptor_with_extra(descriptor_type, index, entity, &[])
+        self.descriptor_with_extra(descriptor_type, index, entity, &[], false, &BTreeMap::new())
     }
 
     /// As [`descriptor`](Self::descriptor), for an entity that has the
@@ -403,6 +404,8 @@ impl EndpointModel {
         index: u16,
         entity: &EntityState,
         extra: &[ExtraMemory],
+        video_unit: bool,
+        audio_latency: &BTreeMap<(bool, u16), u32>,
     ) -> Option<Vec<u8>> {
         let ports = self.ports();
         let mut writer = Writer::new(descriptor_type, index);
@@ -429,6 +432,9 @@ impl EndpointModel {
                 .done(),
             DescriptorType::CONFIGURATION if index == 0 => {
                 let mut counts = self.descriptor_counts();
+                if video_unit {
+                    counts.insert(1, (DescriptorType::VIDEO_UNIT, 1));
+                }
                 if !extra.is_empty() {
                     let more = extra.len() as u16;
                     match counts
@@ -600,14 +606,24 @@ impl EndpointModel {
                 let channel = index - port.base_cluster + 1;
                 let mut name = String::from("Channel ");
                 push_number(&mut name, channel);
+                // An output's channel comes from the unit itself (7.2.16); an input's from its stream, by its map.
+                let signal = if port.input {
+                    0xffff
+                } else {
+                    DescriptorType::AUDIO_UNIT.0
+                };
+                let latency = audio_latency
+                    .get(&(port.input, port.stream))
+                    .copied()
+                    .unwrap_or(0);
                 writer
                     .name(&name)
                     .u16(NO_STRING)
-                    .u16(0xffff) // signal_type: none
+                    .u16(signal)
                     .u16(0) // signal_index
                     .u16(0) // signal_output
-                    .u32(0) // path_latency
-                    .u32(0) // block_latency
+                    .u32(latency) // path_latency
+                    .u32(latency) // block_latency
                     .u16(1) // channel_count
                     .u8(MBLA)
                     .pad_to(100)

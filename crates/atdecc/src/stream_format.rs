@@ -223,14 +223,14 @@ impl StreamFormat {
     }
 
     /// Whether a stream in it is SR class B's: AAF whose frames each hold
-    /// a class B interval's samples, 4000 frames a second. Others go one
-    /// frame each class A interval, as Milan's do, or slower, as a media
-    /// clock's.
+    /// a class B interval's samples, 4000 frames a second, and video, as
+    /// Basic Video sends it (BV-01). Others go one frame each class A
+    /// interval, as Milan's do, or slower, as a media clock's.
     pub fn is_class_b(self) -> bool {
         match self.kind() {
             FormatKind::Aaf(aaf) => nsr_hertz(aaf.nsr)
                 .is_some_and(|rate| u32::from(aaf.samples_per_frame) * 4000 == rate),
-            _ => false,
+            _ => self.is_video(),
         }
     }
 
@@ -918,7 +918,7 @@ mod tests {
         let raw = StreamFormat(0x0700_0000_0000_0000);
         for video in [mjpeg, h264, jpeg2000, sdi, raw] {
             assert!(video.is_video(), "{video:?}");
-            assert!(!video.is_clock() && !video.is_class_b(), "{video:?}");
+            assert!(!video.is_clock() && video.is_class_b(), "{video:?}");
             assert_eq!(video.sample_rate(), None, "{video:?}");
             assert_eq!(video.channels(), None, "{video:?}");
             assert_eq!(video.wire_bandwidth(), None, "{video:?}");

@@ -9,6 +9,7 @@
 
 mod call;
 pub mod model;
+mod video;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
@@ -43,6 +44,7 @@ pub use model::{
     MEMORY_SEGMENT, StreamModel, VENDOR_LOGO_ADDRESS,
 };
 use model::{EntityState, ExtraMemory, name_field};
+pub use video::{VideoChange, VideoCluster, VideoClusterFormat};
 
 /// How long the advertisement stays valid, in units of 2 s.
 const VALID_TIME: u8 = 31;
@@ -56,6 +58,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 /// An output's destination before it has one, as while MAAP claims it.
 pub const UNADDRESSED: MacAddress = MacAddress([0; 6]);
 const PROBE_RETRY: Duration = Duration::from_secs(4);
+/// The most controller changes to video clusters kept for a program that takes none.
+const MOST_VIDEO_CHANGES: usize = 16;
 /// How long a lock lasts without being renewed (Milan 1.3, 5.4.2.2).
 const LOCK_TIME: Duration = Duration::from_secs(60);
 /// LOCK_ENTITY's UNLOCK flag, in the low octet of its flags.
@@ -294,6 +298,12 @@ pub struct Entity {
     calls: call::Calls,
     outgoing: VecDeque<(MacAddress, Vec<u8>)>,
     events: VecDeque<EntityEvent>,
+    /// Its video streams' ports and clusters.
+    video: video::Video,
+    /// Controllers' changes to video clusters, for the program to take.
+    video_changes: VecDeque<VideoChange>,
+    /// Each audio stream's path latency, in nanoseconds, by whether it is an input and its index.
+    audio_latency: BTreeMap<(bool, u16), u32>,
 }
 
 impl Entity {
@@ -359,7 +369,243 @@ impl Entity {
             calls: call::Calls::default(),
             outgoing: VecDeque::new(),
             events: VecDeque::new(),
+            video: video::Video::default(),
+            video_changes: VecDeque::new(),
+            audio_latency: BTreeMap::new(),
         }
+    }
+
+    /// Describes stream input or output `stream` as video in `clusters`, one per codec, or as no video where empty.
+    pub fn set_video_clusters(&mut self, input: bool, stream: u16, clusters: Vec<VideoCluster>) {
+        self.video.set(input, stream, clusters);
+    }
+
+    /// The clusters of stream input or output `stream`, as controllers last set them.
+    pub fn video_clusters(&self, input: bool, stream: u16) -> &[VideoCluster] {
+        self.video
+            .ports
+            .iter()
+            .find(|port| port.input == input && port.stream == stream)
+            .map_or(&[], |port| &port.clusters)
+    }
+
+    /// Sets the path latency each of an audio stream's AUDIO_CLUSTERs states (Basic Audio, BA-09 and BA-10): for an output, from the sound's capture to its going to the MAC; for an input, from its presentation time to its playing.
+    pub fn set_audio_latency(&mut self, input: bool, stream: u16, nanoseconds: u32) {
+        self.audio_latency.insert((input, stream), nanoseconds);
+    }
+
+    /// The next change a controller made to a video cluster, for the program to act on.
+    pub fn take_video_change(&mut self) -> Option<VideoChange> {
+        self.video_changes.pop_front()
+    }
+
+    /// Keeps a change for the program, the oldest let go past [`MOST_VIDEO_CHANGES`] where it takes none.
+    fn push_video_change(&mut self, change: VideoChange) {
+        if self.video_changes.len() >= MOST_VIDEO_CHANGES {
+            self.video_changes.pop_front();
+        }
+        self.video_changes.push_back(change);
+    }
+
+    /// The video ports' descriptor indices, after the audio stream ports.
+    fn video_places(&self) -> Vec<video::Place> {
+        let ports = self.model.ports();
+        let inputs = ports.iter().filter(|port| port.input).count() as u16;
+        self.video.places(inputs, ports.len() as u16 - inputs)
+    }
+
+    /// A video stream's current format.
+    fn video_format_of(&self, input: bool, stream: u16) -> StreamFormat {
+        let streams = if input {
+            &self.model.inputs
+        } else {
+            &self.model.outputs
+        };
+        streams
+            .get(usize::from(stream))
+            .map_or(StreamFormat(0), |stream| stream.current_format)
+    }
+
+    /// The descriptors of its video streams, where `descriptor_type` and `index` name one.
+    fn video_descriptor(&self, descriptor_type: DescriptorType, index: u16) -> Option<Vec<u8>> {
+        if self.video.is_empty() {
+            return None;
+        }
+        let places = self.video_places();
+        match descriptor_type {
+            DescriptorType::VIDEO_UNIT if index == 0 => {
+                let ports = self.model.ports();
+                let inputs = ports.iter().filter(|port| port.input).count() as u16;
+                Some(video::unit(
+                    &places,
+                    &self.video.ports,
+                    (inputs, ports.len() as u16 - inputs),
+                ))
+            }
+            DescriptorType::STREAM_PORT_INPUT | DescriptorType::STREAM_PORT_OUTPUT => {
+                let input = descriptor_type == DescriptorType::STREAM_PORT_INPUT;
+                let at = self.video.port_at(&places, input, index)?;
+                Some(video::port(input, places[at], &self.video.ports[at]))
+            }
+            DescriptorType::VIDEO_CLUSTER => {
+                let (at, offset) = self.video.cluster_at(index)?;
+                let port = &self.video.ports[at];
+                let format = self.video_format_of(port.input, port.stream);
+                Some(video::cluster(
+                    index,
+                    port.input,
+                    &port.clusters[offset],
+                    format,
+                ))
+            }
+            DescriptorType::VIDEO_MAP => {
+                let at = places.iter().position(|place| place.map == Some(index))?;
+                Some(video::map(index, self.video.ports[at].stream))
+            }
+            _ => None,
+        }
+    }
+
+    /// GET_VIDEO_FORMAT and SET_VIDEO_FORMAT on a VIDEO_CLUSTER: SET changes an H.264 cluster's picture size.
+    fn video_format(
+        &mut self,
+        command_type: AemCommandType,
+        payload: &[u8],
+    ) -> (AemStatus, Vec<u8>, bool) {
+        let echo = Vec::from(payload);
+        if payload.len() < 4
+            || DescriptorType(read_u16(payload, 0)) != DescriptorType::VIDEO_CLUSTER
+        {
+            return (AemStatus::NO_SUCH_DESCRIPTOR, echo, false);
+        }
+        let Some((at, offset)) = self.video.cluster_at(read_u16(payload, 2)) else {
+            return (AemStatus::NO_SUCH_DESCRIPTOR, echo, false);
+        };
+        let (input, stream) = (self.video.ports[at].input, self.video.ports[at].stream);
+        let current_format = self.video_format_of(input, stream);
+        let answer = |cluster: &VideoCluster| {
+            let mut answer = Vec::from(&payload[..4]);
+            answer.extend_from_slice(&video::format_fields(cluster, current_format));
+            answer
+        };
+        if command_type == AemCommandType::GET_VIDEO_FORMAT {
+            return (
+                AemStatus::SUCCESS,
+                answer(&self.video.ports[at].clusters[offset]),
+                false,
+            );
+        }
+        if payload.len() < 16 {
+            return (AemStatus::BAD_ARGUMENTS, echo, false);
+        }
+        let wanted = &payload[4..16];
+        let cluster = &self.video.ports[at].clusters[offset];
+        let size = (read_u16(payload, 12), read_u16(payload, 14));
+        let mut fields = video::format_fields(cluster, current_format);
+        fields[8..].copy_from_slice(&video::frame_size(size).to_be_bytes());
+        if wanted != fields || !cluster.sizes.contains(&size) {
+            return (AemStatus::BAD_ARGUMENTS, answer(cluster), false);
+        }
+        if video::current_size(cluster, current_format) == size {
+            return (AemStatus::SUCCESS, answer(cluster), false);
+        }
+        // MJPEG's and raw video's size is the stream format's, set by SET_STREAM_FORMAT.
+        if cluster.format != VideoClusterFormat::H264 {
+            return (AemStatus::NOT_SUPPORTED, answer(cluster), false);
+        }
+        if !input
+            && self
+                .outputs
+                .get(usize::from(stream))
+                .is_some_and(Output::streaming)
+        {
+            return (AemStatus::STREAM_IS_RUNNING, answer(cluster), false);
+        }
+        let cluster = &mut self.video.ports[at].clusters[offset];
+        cluster.current_size = size;
+        let change = VideoChange {
+            input,
+            stream,
+            format: cluster.format,
+            size,
+            rate: cluster.current_rate,
+        };
+        self.push_video_change(change);
+        let cluster = &self.video.ports[at].clusters[offset];
+        (AemStatus::SUCCESS, answer(cluster), true)
+    }
+
+    /// GET_SAMPLING_RATE and SET_SAMPLING_RATE on a VIDEO_CLUSTER: its frame rate.
+    fn video_rate(
+        &mut self,
+        command_type: AemCommandType,
+        payload: &[u8],
+    ) -> (AemStatus, Vec<u8>, bool) {
+        let mut answer = Vec::from(payload);
+        answer.resize(8, 0);
+        let Some((at, offset)) = self.video.cluster_at(read_u16(payload, 2)) else {
+            return (AemStatus::NO_SUCH_DESCRIPTOR, answer, false);
+        };
+        let (input, stream) = (self.video.ports[at].input, self.video.ports[at].stream);
+        let current = self.video.ports[at].clusters[offset].current_rate;
+        answer[4..8].copy_from_slice(&current.to_be_bytes());
+        if command_type == AemCommandType::GET_SAMPLING_RATE {
+            return (AemStatus::SUCCESS, answer, false);
+        }
+        let rate = read_u32(payload, 4);
+        if !self.video.ports[at].clusters[offset].rates.contains(&rate) {
+            return (AemStatus::BAD_ARGUMENTS, answer, false);
+        }
+        if rate == current {
+            return (AemStatus::SUCCESS, answer, false);
+        }
+        if !input
+            && self
+                .outputs
+                .get(usize::from(stream))
+                .is_some_and(Output::streaming)
+        {
+            return (AemStatus::STREAM_IS_RUNNING, answer, false);
+        }
+        let cluster = &mut self.video.ports[at].clusters[offset];
+        cluster.current_rate = rate;
+        let change = VideoChange {
+            input,
+            stream,
+            format: cluster.format,
+            size: cluster.current_size,
+            rate,
+        };
+        self.push_video_change(change);
+        answer[4..8].copy_from_slice(&rate.to_be_bytes());
+        (AemStatus::SUCCESS, answer, true)
+    }
+
+    /// GET_VIDEO_MAP on a video stream port: its stream to the cluster of its current format.
+    fn video_map(&self, payload: &[u8]) -> (AemStatus, Vec<u8>, bool) {
+        let echo = Vec::from(payload);
+        if payload.len() < 8 {
+            return (AemStatus::BAD_ARGUMENTS, echo, false);
+        }
+        let input = match DescriptorType(read_u16(payload, 0)) {
+            DescriptorType::STREAM_PORT_INPUT => true,
+            DescriptorType::STREAM_PORT_OUTPUT => false,
+            _ => return (AemStatus::NO_SUCH_DESCRIPTOR, echo, false),
+        };
+        let places = self.video_places();
+        let Some(at) = self.video.port_at(&places, input, read_u16(payload, 2)) else {
+            return (AemStatus::NO_SUCH_DESCRIPTOR, echo, false);
+        };
+        if read_u16(payload, 4) != 0 {
+            return (AemStatus::BAD_ARGUMENTS, echo, false);
+        }
+        let port = &self.video.ports[at];
+        let cluster = video::current_cluster(port, self.video_format_of(input, port.stream));
+        let mut answer = Vec::from(&payload[..6]);
+        for value in [1, 1, 0, port.stream, 0, 0, cluster] {
+            answer.extend_from_slice(&u16::to_be_bytes(value));
+        }
+        (AemStatus::SUCCESS, answer, false)
     }
 
     /// Keeps a log of the latest `ring` octets written with
@@ -1797,6 +2043,7 @@ impl Entity {
             AemCommandType::SET_STREAM_FORMAT
                 | AemCommandType::SET_NAME
                 | AemCommandType::SET_SAMPLING_RATE
+                | AemCommandType::SET_VIDEO_FORMAT
                 | AemCommandType::SET_CLOCK_SOURCE
                 | AemCommandType::SET_CONTROL
                 | AemCommandType::SET_MAX_TRANSIT_TIME
@@ -1860,12 +2107,17 @@ impl Entity {
                 }
                 let descriptor_type = DescriptorType(read_u16(payload, 4));
                 let index = read_u16(payload, 6);
-                match self.model.descriptor_with_extra(
-                    descriptor_type,
-                    index,
-                    &self.entity_state(),
-                    &self.extra_memory(),
-                ) {
+                let video = self.video_descriptor(descriptor_type, index);
+                match video.or_else(|| {
+                    self.model.descriptor_with_extra(
+                        descriptor_type,
+                        index,
+                        &self.entity_state(),
+                        &self.extra_memory(),
+                        !self.video.is_empty(),
+                        &self.audio_latency,
+                    )
+                }) {
                     Some(descriptor) => {
                         let mut answer = Vec::from(&payload[..4]);
                         answer.extend_from_slice(&descriptor);
@@ -1939,15 +2191,42 @@ impl Entity {
             AemCommandType::GET_NAME | AemCommandType::SET_NAME => {
                 self.name(command.command_type, payload)
             }
+            AemCommandType::GET_SAMPLING_RATE | AemCommandType::SET_SAMPLING_RATE
+                if payload.len() >= 4
+                    && DescriptorType(read_u16(payload, 0)) == DescriptorType::VIDEO_CLUSTER =>
+            {
+                self.video_rate(command.command_type, payload)
+            }
+            AemCommandType::GET_VIDEO_FORMAT | AemCommandType::SET_VIDEO_FORMAT => {
+                self.video_format(command.command_type, payload)
+            }
+            AemCommandType::GET_VIDEO_MAP => self.video_map(payload),
             AemCommandType::GET_SAMPLING_RATE | AemCommandType::SET_SAMPLING_RATE => {
-                if short(8) || DescriptorType(read_u16(payload, 0)) != DescriptorType::AUDIO_UNIT {
+                // GET's command is the descriptor alone, SET's adds the rate (7.4.22); an answer always has the current rate.
+                let set = command.command_type == AemCommandType::SET_SAMPLING_RATE;
+                if short(4)
+                    || DescriptorType(read_u16(payload, 0)) != DescriptorType::AUDIO_UNIT
+                    || read_u16(payload, 2) != 0
+                {
                     return (AemStatus::NO_SUCH_DESCRIPTOR, echo(), false);
                 }
+                if set && short(8) {
+                    return (AemStatus::BAD_ARGUMENTS, echo(), false);
+                }
                 let mut answer = echo();
-                if command.command_type == AemCommandType::SET_SAMPLING_RATE {
+                answer.resize(8, 0);
+                let current = self.model.current_sampling_rate.to_be_bytes();
+                if set {
                     let rate = read_u32(payload, 4);
                     if !self.model.sampling_rates.contains(&rate) {
+                        answer[4..8].copy_from_slice(&current);
                         return (AemStatus::BAD_ARGUMENTS, answer, false);
+                    }
+                    if rate != self.model.current_sampling_rate
+                        && self.rate_change_blocked(rate, None)
+                    {
+                        answer[4..8].copy_from_slice(&current);
+                        return (AemStatus::STREAM_IS_RUNNING, answer, false);
                     }
                     if rate != self.model.current_sampling_rate {
                         self.model.current_sampling_rate = rate;
@@ -1960,13 +2239,20 @@ impl Entity {
                 (AemStatus::SUCCESS, answer, true)
             }
             AemCommandType::GET_CLOCK_SOURCE | AemCommandType::SET_CLOCK_SOURCE => {
-                if short(6) || DescriptorType(read_u16(payload, 0)) != DescriptorType::CLOCK_DOMAIN
+                // GET's command is the descriptor alone, SET's adds the source (7.4.23).
+                let set = command.command_type == AemCommandType::SET_CLOCK_SOURCE;
+                if short(4)
+                    || DescriptorType(read_u16(payload, 0)) != DescriptorType::CLOCK_DOMAIN
+                    || read_u16(payload, 2) != 0
                 {
                     return (AemStatus::NO_SUCH_DESCRIPTOR, echo(), false);
                 }
+                if set && short(6) {
+                    return (AemStatus::BAD_ARGUMENTS, echo(), false);
+                }
                 let mut answer = echo();
                 answer.resize(8, 0);
-                if command.command_type == AemCommandType::SET_CLOCK_SOURCE {
+                if set {
                     let source = read_u16(payload, 4);
                     if source >= self.model.clock_sources() {
                         return (AemStatus::BAD_ARGUMENTS, answer, false);
@@ -2175,9 +2461,16 @@ impl Entity {
         };
         let add = command_type == AemCommandType::ADD_AUDIO_MAPPINGS;
         let mut mappings = self.input_mappings[usize::from(port.index)].clone();
+        // A stream channel added is one its current format carries (Basic Audio §5, Milan 5.4.2.27); any may be removed.
+        let carried = self
+            .model
+            .inputs
+            .get(usize::from(port.stream))
+            .and_then(|stream| stream.current_format.channels())
+            .unwrap_or(port.channels);
         for mapping in changed.mappings() {
             let fits = mapping.stream_index == port.stream
-                && mapping.stream_channel < port.channels
+                && (!add || mapping.stream_channel < carried)
                 && mapping.cluster_offset < port.channels
                 && mapping.cluster_channel == 0;
             if !fits {
@@ -2217,6 +2510,15 @@ impl Entity {
         }
         let descriptor_type = DescriptorType(read_u16(payload, 0));
         let index = read_u16(payload, 2);
+        // A format at another rate moves the other streams, which none running may be.
+        let rate_blocked = (payload.len() >= 12)
+            .then(|| StreamFormat(read_u64(payload, 4)))
+            .filter(|format| !format.is_clock())
+            .and_then(StreamFormat::sample_rate)
+            .is_some_and(|rate| {
+                rate != self.model.current_sampling_rate
+                    && self.rate_change_blocked(rate, Some((descriptor_type, index)))
+            });
         // A bound input or a streaming output keeps its format (Milan,
         // 5.4.2.7).
         let running = match descriptor_type {
@@ -2247,7 +2549,7 @@ impl Entity {
                 answer.extend_from_slice(&stream.current_format.0.to_be_bytes());
                 return (AemStatus::BAD_ARGUMENTS, answer, false);
             }
-            if running && format != stream.current_format {
+            if (running || rate_blocked) && format != stream.current_format {
                 answer.extend_from_slice(&stream.current_format.0.to_be_bytes());
                 return (AemStatus::STREAM_IS_RUNNING, answer, false);
             }
@@ -2319,6 +2621,30 @@ impl Entity {
     /// than a frame there, to that packing of the most channels it offers
     /// at `rate`, telling registered controllers. A current format adapted
     /// from an up-to one moves adapted alike where the new one admits it.
+    /// Whether an audio stream other than `except` that runs, a bound input or a streaming output, is at another rate than `rate`, which a change to it would move from under the stream (Basic Audio §5).
+    fn rate_change_blocked(&self, rate: u32, except: Option<(DescriptorType, u16)>) -> bool {
+        let moved = |model: Option<&StreamModel>| {
+            model.is_some_and(|model| {
+                !model.current_format.is_clock()
+                    && model
+                        .current_format
+                        .sample_rate()
+                        .is_some_and(|at| at != rate)
+            })
+        };
+        let input = self.inputs.iter().enumerate().any(|(index, input)| {
+            except != Some((DescriptorType::STREAM_INPUT, index as u16))
+                && input.binding.is_some()
+                && moved(self.model.inputs.get(index))
+        });
+        let output = self.outputs.iter().enumerate().any(|(index, output)| {
+            except != Some((DescriptorType::STREAM_OUTPUT, index as u16))
+                && output.streaming()
+                && moved(self.model.outputs.get(index))
+        });
+        input || output
+    }
+
     fn follow_rate(&mut self, rate: u32, except: Option<(DescriptorType, u16)>) {
         let mut moved = Vec::new();
         for (descriptor_type, streams) in [
