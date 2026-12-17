@@ -69,6 +69,9 @@ const MAX_TRANSIT_TIME: u32 = 2_000_000;
 /// A class B stream output's max transit time when none is set, in
 /// nanoseconds, room for a Wi-Fi hop.
 const MAX_TRANSIT_TIME_CLASS_B: u32 = 12_000_000;
+/// A video stream output's max transit time when none is set: class B's
+/// 50 ms (Basic Video §4, IEEE 1722-2016 Table 3).
+const MAX_TRANSIT_TIME_VIDEO: u32 = 50_000_000;
 /// The registered controllers an entity keeps (Milan 1.3, 5.4.2.20).
 const MOST_REGISTERED: usize = 16;
 /// The Milan specification this entity implements.
@@ -217,9 +220,11 @@ impl Output {
     }
 }
 
-/// A stream output's max transit time when none is set, by its class.
-fn default_transit(class_b: bool) -> u32 {
-    if class_b {
+/// A stream output's max transit time when none is set, by its format.
+fn default_transit(format: StreamFormat) -> u32 {
+    if format.is_video() {
+        MAX_TRANSIT_TIME_VIDEO
+    } else if format.is_class_b() {
         MAX_TRANSIT_TIME_CLASS_B
     } else {
         MAX_TRANSIT_TIME
@@ -319,7 +324,7 @@ impl Entity {
                 destination,
                 vlan_id: SR_CLASS_VLAN,
                 reservation: OutputReservation::default(),
-                max_transit_time: default_transit(stream.class_b()),
+                max_transit_time: default_transit(stream.current_format),
                 counters: [0; 32],
             })
             .collect();
@@ -551,6 +556,10 @@ impl Entity {
         answer[4..8].copy_from_slice(&current.to_be_bytes());
         if command_type == AemCommandType::GET_SAMPLING_RATE {
             return (AemStatus::SUCCESS, answer, false);
+        }
+        // SET's rate follows the descriptor (7.4.22).
+        if payload.len() < 8 {
+            return (AemStatus::BAD_ARGUMENTS, answer, false);
         }
         let rate = read_u32(payload, 4);
         if !self.video.ports[at].clusters[offset].rates.contains(&rate) {
@@ -949,7 +958,7 @@ impl Entity {
             .get(at)
             .zip(self.model.outputs.get(at))
             .is_none_or(|(output, stream)| {
-                output.max_transit_time == default_transit(stream.class_b())
+                output.max_transit_time == default_transit(stream.current_format)
             })
     }
 
@@ -957,10 +966,17 @@ impl Entity {
     /// before, as the entity starts; zero is the default.
     pub fn restore_max_transit_time(&mut self, index: u16, nanoseconds: u32) {
         let at = usize::from(index);
-        let class_b = self.model.outputs.get(at).is_some_and(StreamModel::class_b);
+        let Some(format) = self
+            .model
+            .outputs
+            .get(at)
+            .map(|stream| stream.current_format)
+        else {
+            return;
+        };
         if let Some(output) = self.outputs.get_mut(at) {
             output.max_transit_time = match nanoseconds {
-                0 => default_transit(class_b),
+                0 => default_transit(format),
                 nanoseconds => nanoseconds,
             };
         }
@@ -2324,12 +2340,14 @@ impl Entity {
                     return (AemStatus::NO_SUCH_DESCRIPTOR, echo(), false);
                 }
                 let index = read_u16(payload, 2);
-                let class_b = self
+                let format = self
                     .model
                     .outputs
                     .get(usize::from(index))
-                    .is_some_and(StreamModel::class_b);
-                let Some(output) = self.outputs.get_mut(usize::from(index)) else {
+                    .map(|stream| stream.current_format);
+                let (Some(format), Some(output)) =
+                    (format, self.outputs.get_mut(usize::from(index)))
+                else {
                     return (AemStatus::NO_SUCH_DESCRIPTOR, echo(), false);
                 };
                 let mut answer = Vec::from(&payload[..4]);
@@ -2339,7 +2357,7 @@ impl Entity {
                     }
                     // Zero asks for the default.
                     let wanted = match read_u64(payload, 4) {
-                        0 => default_transit(class_b),
+                        0 => default_transit(format),
                         nanoseconds => u32::try_from(nanoseconds).unwrap_or(u32::MAX),
                     };
                     // A streaming output keeps it (Milan, 5.4.2.30).
@@ -2591,22 +2609,26 @@ impl Entity {
         (AemStatus::SUCCESS, answer, true)
     }
 
-    /// Keeps a stream output's max transit time its class's default where
-    /// its format moved it from the class of `before`, whose default it
-    /// was, telling registered controllers.
+    /// Keeps a stream output's max transit time its format's default where
+    /// its format moved it from the default of `before`, which it had,
+    /// telling registered controllers.
     fn transit_follows_class(&mut self, index: u16, before: StreamFormat) {
         let at = usize::from(index);
-        let Some(now) = self.model.outputs.get(at).map(StreamModel::class_b) else {
+        let Some(now) = self
+            .model
+            .outputs
+            .get(at)
+            .map(|stream| stream.current_format)
+        else {
             return;
         };
-        let was = before.is_class_b();
+        let (was, nanoseconds) = (default_transit(before), default_transit(now));
         let Some(output) = self.outputs.get_mut(at) else {
             return;
         };
-        if now == was || output.max_transit_time != default_transit(was) {
+        if nanoseconds == was || output.max_transit_time != was {
             return;
         }
-        let nanoseconds = default_transit(now);
         output.max_transit_time = nanoseconds;
         self.events
             .push_back(EntityEvent::MaxTransitTimeChanged { index, nanoseconds });

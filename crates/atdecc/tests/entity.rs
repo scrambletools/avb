@@ -1281,6 +1281,16 @@ fn a_video_output_is_described_by_its_clusters() {
         (status, &rate[4..8]),
         (AemStatus::SUCCESS, &30u32.to_be_bytes()[..])
     );
+    // A SET without its rate is refused, not read past its end.
+    for length in 4..8 {
+        let mut set = cluster_1.to_vec();
+        set.resize(length, 0);
+        let (status, rate) = ask(&mut talker, AemCommandType::SET_SAMPLING_RATE, &set);
+        assert_eq!(
+            (status, &rate[4..8]),
+            (AemStatus::BAD_ARGUMENTS, &30u32.to_be_bytes()[..])
+        );
+    }
     let (status, format) = ask(&mut talker, AemCommandType::GET_VIDEO_FORMAT, &cluster_1);
     assert_eq!(status, AemStatus::SUCCESS);
     assert_eq!(
@@ -1325,6 +1335,57 @@ fn a_video_output_is_described_by_its_clusters() {
         .0,
         AemStatus::NO_SUCH_DESCRIPTOR
     );
+}
+
+/// A video output's max transit time is class B's 50 ms unless set, as it starts, when a controller asks for the default, and when restored as the default (Basic Video §4).
+#[test]
+fn a_video_outputs_default_transit_is_50_ms() {
+    use atdecc::aecp::AemCommandType;
+
+    const MJPEG_720P: StreamFormat = StreamFormat(0x0302_0080_0001_a05a);
+    let mut model = model(TALKER, "Talker", true);
+    model.outputs.push(StreamModel {
+        name: "Camera".into(),
+        formats: vec![MJPEG_720P],
+        current_format: MJPEG_720P,
+        channels: 0,
+    });
+    let mut talker = Entity::new(
+        model,
+        &[
+            (StreamId(1), MacAddress([0x91, 0xe0, 0xf0, 0, 0, 1])),
+            (StreamId(2), MacAddress([0x91, 0xe0, 0xf0, 0, 0, 2])),
+        ],
+    );
+    talker.start(Instant::ZERO);
+    while talker.poll_transmit().is_some() {}
+    assert_eq!(talker.max_transit_time(1), Some(50_000_000));
+    assert!(talker.max_transit_time_is_default(1));
+    assert_eq!(
+        talker.max_transit_time(0),
+        Some(2_000_000),
+        "the audio output's"
+    );
+    let set = |nanoseconds: u64| {
+        let mut payload = vec![0x00, 0x06, 0, 1];
+        payload.extend_from_slice(&nanoseconds.to_be_bytes());
+        payload
+    };
+    let (status, _) = ask(
+        &mut talker,
+        AemCommandType::SET_MAX_TRANSIT_TIME,
+        &set(20_000_000),
+    );
+    assert_eq!(status, AemStatus::SUCCESS);
+    assert!(!talker.max_transit_time_is_default(1));
+    let (status, answer) = ask(&mut talker, AemCommandType::SET_MAX_TRANSIT_TIME, &set(0));
+    assert_eq!(
+        (status, &answer[4..12]),
+        (AemStatus::SUCCESS, &50_000_000u64.to_be_bytes()[..])
+    );
+    talker.restore_max_transit_time(1, 20_000_000);
+    talker.restore_max_transit_time(1, 0);
+    assert_eq!(talker.max_transit_time(1), Some(50_000_000));
 }
 
 /// A talker whose streams change takes over from itself: the controller
