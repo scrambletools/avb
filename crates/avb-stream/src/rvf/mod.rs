@@ -365,10 +365,11 @@ pub struct Packer {
 impl Packer {
     /// Packs `format`'s pictures for `stream_id`, each line due
     /// `max_transit_ns` after it is sent. None for a format Basic Video's
-    /// talker does not send: other than progressive 8-bit 4:2:2 at a rate
-    /// of Table 42.
+    /// talker does not send: other than progressive 8-bit 4:2:2 in BT.709
+    /// at a rate of Table 42.
     pub fn new(stream_id: u64, format: RawFormat, max_transit_ns: u32) -> Option<Self> {
         if format.packing()? != Packing::Uyvy
+            || format.colorspace != BT709
             || format.interlaced
             || format.width == 0
             || format.height == 0
@@ -411,14 +412,14 @@ impl Packer {
 
     /// The most frames sent in one of `intervals_per_second` intervals,
     /// 8000 for class A and 4000 for class B: the reservation's
-    /// MaxIntervalFrames.
+    /// MaxIntervalFrames, a rate with the pull-down counted at its nominal
+    /// value as Basic Video says (4.1).
     pub fn max_interval_frames(&self, intervals_per_second: u32) -> u16 {
-        let Some((rate, (numerator, denominator))) = self.format.rate() else {
+        let Some((rate, _)) = self.format.rate() else {
             return 0;
         };
-        let frames =
-            u64::from(self.format.height) * self.per_line as u64 * u64::from(rate) * numerator;
-        let per_interval = frames.div_ceil(u64::from(intervals_per_second) * denominator);
+        let frames = u64::from(self.format.height) * self.per_line as u64 * u64::from(rate);
+        let per_interval = frames.div_ceil(u64::from(intervals_per_second));
         u16::try_from(per_interval).unwrap_or(u16::MAX)
     }
 
@@ -540,10 +541,12 @@ pub struct Picture {
     /// long, as they came.
     pub data: Vec<u8>,
     /// When its first line is due on this computer's clock, by its
-    /// presentation time on gPTP's; none where gPTP time is not kept here.
+    /// presentation time on gPTP's, or by a later line's where the first
+    /// was lost; none where gPTP time is not kept here or no line was timed.
     pub at: Option<Instant>,
-    /// When its last line is due, as `at` is its first's: when the whole
-    /// picture shows.
+    /// When its last line is due, as `at` is its first's, or a line short
+    /// of a frame period after `at` where it was lost or untimed: when the
+    /// whole picture shows.
     pub last_at: Option<Instant>,
     /// Frames of it not received, whose lines keep the last picture's.
     pub missing: u32,
@@ -769,9 +772,22 @@ mod tests {
         let packer = Packer::new(STREAM, basic(320, 240), 2_000_000).unwrap();
         assert_eq!(packer.max_interval_frames(8000), 1);
         assert_eq!(packer.max_interval_frames(4000), 2);
-        // A talker sends neither 4:2:0 nor interlaced video.
+        // 29.97 counts as 30: 1112 lines of 3 frames, 100,080 frames a
+        // second, take 26 a class B interval, not the 25 of 99,980.
+        let pulled_down = RawFormat {
+            pull_down: true,
+            ..basic(1920, 1112)
+        };
+        let packer = Packer::new(STREAM, pulled_down, 50_000_000).unwrap();
+        assert_eq!(packer.max_interval_frames(4000), 26);
+        // A talker sends neither 4:2:0, nor BT.601, nor interlaced video.
         let esp = raw_format(StreamFormat(0x0701_1215_0140_00f0)).unwrap();
         assert!(Packer::new(STREAM, esp, 0).is_none());
+        let bt601 = RawFormat {
+            colorspace: 0x7,
+            ..basic(320, 240)
+        };
+        assert!(Packer::new(STREAM, bt601, 0).is_none());
         let interlaced = RawFormat {
             interlaced: true,
             ..basic(320, 240)

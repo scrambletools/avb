@@ -247,18 +247,20 @@ impl Taking {
         let last = self.last_time.take();
         self.received = 0;
         self.reached = 0;
-        let at = first.and_then(|timestamp| self.due(timestamp));
-        // Where only the first line is timed, as frames of whole lines are,
-        // the last is due a line short of a frame period after it.
+        // A lost first line is due a later line's time less the lines before it.
+        let at = match (first, last) {
+            (Some(timestamp), _) => self.due(timestamp),
+            (None, Some((line, timestamp))) => self
+                .due(timestamp)
+                .zip(self.after_first(line))
+                .and_then(|(due, after)| due.checked_sub(after)),
+            (None, None) => None,
+        };
         let last_at = match last {
-            Some((line, timestamp)) if usize::from(line) == self.lines || first.is_none() => {
-                self.due(timestamp)
-            }
-            _ => at.and_then(|at| {
-                let period = self.format.frame_period_ns()?;
-                let lines = self.lines as u64;
-                Some(at + Duration::from_nanos(period * (lines - 1) / lines))
-            }),
+            Some((line, timestamp)) if usize::from(line) == self.lines => self.due(timestamp),
+            _ => at
+                .zip(self.after_first(self.format.height))
+                .map(|(at, after)| at + after),
         };
         if last_at.is_some_and(|last_at| last_at < Instant::now()) {
             self.counts.late.fetch_add(1, Ordering::Relaxed);
@@ -280,6 +282,14 @@ impl Taking {
             }
             Err(TrySendError::Disconnected(_)) => false,
         }
+    }
+
+    /// How long after the first line `line` is due, the lines spread
+    /// evenly across the frame period as Basic Video sends them.
+    fn after_first(&self, line: u16) -> Option<Duration> {
+        let period = self.format.frame_period_ns()?;
+        let before = u64::from(line.saturating_sub(1));
+        Some(Duration::from_nanos(period * before / self.lines as u64))
     }
 
     /// When a line of presentation time `timestamp` is due on this
@@ -308,6 +318,7 @@ mod tests {
 
     use atdecc::stream_format::StreamFormat;
 
+    use crate::clock::GptpLine;
     use crate::rvf::{Packer, Pdu, basic_format, build, raw_format};
 
     const STREAM: u64 = 0x8c1f_6436_c180_0242;
@@ -382,6 +393,46 @@ mod tests {
         assert_eq!(pictures.try_recv().unwrap().missing, 1);
         assert_eq!(pictures.try_recv().unwrap().missing, 0);
         assert_eq!(counts.read(), [958, 2, 4, 0, 0, 0]);
+    }
+
+    /// A picture whose first line was lost is due when that line would
+    /// have been, by a later line's time less the lines sent before it.
+    #[test]
+    fn a_lost_first_line_keeps_the_pictures_time() {
+        let format = raw_format(basic_format(320, 240, 0x15)).unwrap();
+        let mut packer = Packer::new(STREAM, format, 50_000_000).unwrap();
+        let (sink, pictures) = sync_channel(1);
+        let clock = MediaClock::from_line(|| {
+            let now = avb_net::clock::monotonic_now().as_nanos() as i64;
+            Some(GptpLine {
+                monotonic: now,
+                gptp: now,
+                rate: 1.0,
+            })
+        });
+        let counts = Arc::new(Counts::default());
+        let mut taking = Taking::new(STREAM, format, sink, counts, clock).unwrap();
+        let send = avb_net::clock::monotonic_now().as_nanos() as i64;
+        let mut avtpdus = Vec::new();
+        assert!(
+            packer.picture(&vec![0; 640 * 240], send, Some(0), |_, avtpdu| {
+                avtpdus.push(avtpdu.to_vec())
+            })
+        );
+        let timestamp = |avtpdu: &[u8]| rvf::parse(avtpdu).unwrap().timestamp.unwrap();
+        let first_due = taking.due(timestamp(&avtpdus[0])).unwrap();
+        let last_due = taking.due(timestamp(&avtpdus[239])).unwrap();
+        for avtpdu in &avtpdus[1..] {
+            assert!(taking.frame(&ethernet(avtpdu)));
+        }
+        let picture = pictures.try_recv().unwrap();
+        assert_eq!(picture.missing, 1);
+        let near = |at: Option<Instant>, due: Instant| {
+            let at = at.unwrap();
+            at.max(due) - at.min(due) < Duration::from_millis(1)
+        };
+        assert!(near(picture.at, first_due), "{:?}", picture.at);
+        assert!(near(picture.last_at, last_due), "{:?}", picture.last_at);
     }
 
     /// esp-cam's 4:2:0 frames, three whole lines each.
