@@ -13,7 +13,11 @@
 //! then the message's own fields: a Ring command's [`Ring`], a Probe
 //! response's [`ProbeAnswer`], and from version 2 a side's
 //! [`CallStreams`] in the caller's response to Ringing and in the
-//! callee's Accept. A response echoes the command's message and
+//! callee's Accept. Version 3 proposes a Ring's [`RingFlags`], the
+//! Probe flags from [`CallFlags::PICTURES`] on and
+//! [`CallMessageType::PREVIEW`]; this crate sends them at version 2, and
+//! reads a Ring's flags wherever they are there. A response echoes the
+//! command's message and
 //! `call_id` with its sender's version. A receiver takes any version from
 //! 1, ignoring fields after those it knows, so later versions only add
 //! fields at the end; a peer of version 1 sends no streams.
@@ -60,6 +64,10 @@ code! {
         const HANG_UP = 8;
         /// A call goes on, every 2 s from each side.
         const ALIVE = 9;
+        /// The callee asks to see and hear the caller before it answers, a
+        /// call preview; to the caller's controller, with the common fields
+        /// alone both ways (protocol version 3, proposed).
+        const PREVIEW = 0x000a;
     }
 }
 
@@ -74,6 +82,9 @@ code! {
         const BAD_ARGUMENTS = 7;
         /// Rung too often: try again later.
         const NO_RESOURCES = 8;
+        /// The caller doesn't permit a preview of the call, or no longer
+        /// does, or doesn't know the call.
+        const NOT_SUPPORTED = 11;
     }
 }
 
@@ -84,6 +95,26 @@ flags! {
         const TAKES_CALLS = 0x01;
         /// Its app is open, so a ring shows at once.
         const APP_OPEN = 0x02;
+        /// It can send or show pictures in a call (protocol version 3).
+        const PICTURES = 0x04;
+        /// It answers calls without a person (protocol version 3).
+        const AUTO_ANSWER = 0x08;
+        /// It can send and receive its call streams in Class A (protocol
+        /// version 3).
+        const CLASS_A = 0x10;
+        /// It supports call preview (protocol version 3).
+        const PREVIEW = 0x20;
+    }
+}
+
+flags! {
+    /// What a Ring says of the call, in the octet after the name
+    /// (protocol version 3, proposed); a Ring without it says none.
+    pub struct RingFlags(u8) {
+        /// The caller wants sound alone.
+        const AUDIO_ONLY = 0x01;
+        /// The caller permits a preview of the call.
+        const PREVIEW_OK = 0x02;
     }
 }
 
@@ -248,24 +279,38 @@ pub fn encode_response(
     message.encode(&header, out)
 }
 
-/// A Ring command's fields: the caller's name.
+/// A Ring command's fields: the caller's name, then its flags, which
+/// an earlier peer's Ring lacks and its reader ignores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ring<'a> {
     pub name: &'a str,
+    pub flags: RingFlags,
 }
 
 impl<'a> Ring<'a> {
     /// The most octets its fields take.
-    pub const MAX_LEN: usize = 1 + NAME_MAX;
+    pub const MAX_LEN: usize = 2 + NAME_MAX;
 
     pub fn decode(data: &'a [u8]) -> Result<Self, CallError> {
-        let (name, _) = decode_name(data)?;
-        Ok(Self { name })
+        let (name, length) = decode_name(data)?;
+        let flags = data
+            .get(length)
+            .copied()
+            .map_or(RingFlags::empty(), RingFlags);
+        Ok(Self { name, flags })
     }
 
     /// Encodes its fields into `out`, giving their length.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, EncodeError> {
-        encode_name(self.name, out)
+        let length = encode_name(self.name, out)?;
+        let Some(flags) = out.get_mut(length) else {
+            return Err(EncodeError::BufferTooSmall {
+                needed: length + 1,
+                available: out.len(),
+            });
+        };
+        *flags = self.flags.0;
+        Ok(length + 1)
     }
 }
 
@@ -451,7 +496,12 @@ mod tests {
     #[test]
     fn a_ring_keeps_its_fields() {
         let mut fields = [0; Ring::MAX_LEN];
-        let length = Ring { name: "Kitchen Pi" }.encode(&mut fields).unwrap();
+        let ring = Ring {
+            name: "Kitchen Pi",
+            flags: RingFlags::PREVIEW_OK,
+        };
+        let length = ring.encode(&mut fields).unwrap();
+        assert_eq!(&fields[length - 2..length], &[b'i', 0x02]);
         let mut message = CallMessage::new(CallMessageType::RING, 0x0123_4567_89ab_cdef);
         message.data = &fields[..length];
         let mut out = [0; 128];
@@ -470,13 +520,39 @@ mod tests {
         );
         let decoded = CallMessage::from_pdu(&pdu).unwrap();
         assert_eq!(decoded, message);
-        assert_eq!(Ring::decode(decoded.data).unwrap().name, "Kitchen Pi");
+        assert_eq!(Ring::decode(decoded.data), Ok(ring));
+    }
+
+    #[test]
+    fn a_ring_without_flags_says_none() {
+        let ring = Ring::decode(&[3, b'M', b'a', b'c']).unwrap();
+        assert_eq!(ring.name, "Mac");
+        assert_eq!(ring.flags, RingFlags::empty());
+    }
+
+    /// The numbers AV Calling §3.2, §3.4 and §4.4 give the version 3
+    /// proposals.
+    #[test]
+    fn preview_has_the_profile_s_numbers() {
+        assert_eq!(CallMessageType::PREVIEW.0, 0x000a);
+        assert_eq!(CallStatus::NOT_SUPPORTED.0, 11);
+        let flags = [
+            CallFlags::PICTURES,
+            CallFlags::AUTO_ANSWER,
+            CallFlags::CLASS_A,
+            CallFlags::PREVIEW,
+        ];
+        assert_eq!(flags.map(CallFlags::bits), [0x04, 0x08, 0x10, 0x20]);
+        assert_eq!(RingFlags::AUDIO_ONLY.bits(), 0x01);
+        assert_eq!(RingFlags::PREVIEW_OK.bits(), 0x02);
     }
 
     #[test]
     fn a_probe_answer_keeps_its_fields() {
         let answer = ProbeAnswer {
-            flags: CallFlags::TAKES_CALLS.union(CallFlags::APP_OPEN),
+            flags: CallFlags::TAKES_CALLS
+                .union(CallFlags::APP_OPEN)
+                .union(CallFlags::PREVIEW),
             name: "Desk — studio",
         };
         let mut fields = [0; ProbeAnswer::MAX_LEN];
@@ -527,7 +603,9 @@ mod tests {
         };
         let message = CallMessage::from_pdu(&pdu).unwrap();
         assert_eq!(message.version, 3);
-        assert_eq!(Ring::decode(message.data).unwrap().name, "Pi");
+        let ring = Ring::decode(message.data).unwrap();
+        assert_eq!(ring.name, "Pi");
+        assert_eq!(ring.flags.bits(), 0xee);
     }
 
     #[test]
@@ -587,21 +665,35 @@ mod tests {
         assert_eq!(Ring::decode(&[0]).unwrap().name, "");
         let mut out = [0; 128];
         let long = "x".repeat(NAME_MAX + 1);
+        let ring = |name| Ring {
+            name,
+            flags: RingFlags::empty(),
+        };
         assert_eq!(
-            Ring { name: &long }.encode(&mut out),
+            ring(&long).encode(&mut out),
             Err(EncodeError::OutOfRange("name"))
         );
         assert_eq!(
-            Ring { name: "a\tb" }.encode(&mut out),
+            ring("a\tb").encode(&mut out),
             Err(EncodeError::OutOfRange("name"))
         );
         assert_eq!(
-            Ring { name: "abc" }.encode(&mut out[..3]),
+            ring("abc").encode(&mut out[..3]),
             Err(EncodeError::BufferTooSmall {
                 needed: 4,
                 available: 3
             })
         );
+        assert_eq!(
+            ring("abc").encode(&mut out[..4]),
+            Err(EncodeError::BufferTooSmall {
+                needed: 5,
+                available: 4
+            })
+        );
+        let mut longest = [0; Ring::MAX_LEN];
+        let name = "x".repeat(NAME_MAX);
+        assert_eq!(ring(&name).encode(&mut longest), Ok(Ring::MAX_LEN));
     }
 
     #[test]

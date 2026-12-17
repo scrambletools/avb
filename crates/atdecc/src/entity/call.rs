@@ -14,7 +14,7 @@ use super::Entity;
 use crate::aecp::VendorUniquePdu;
 use crate::call::{
     CALL_PROTOCOL_ID, CallFlags, CallMessage, CallMessageType, CallStatus, ProbeAnswer, Ring,
-    check_name,
+    RingFlags, check_name,
 };
 use crate::id::EntityId;
 use crate::time::Instant;
@@ -38,6 +38,8 @@ pub struct CallSettings {
     pub name: String,
     /// Whether the app that shows calls is open, so a ring shows at once.
     pub app_open: bool,
+    /// Whether that app supports call preview, which a Probe answer says.
+    pub previews: bool,
 }
 
 /// What happened with calls that the program running the entity acts on.
@@ -48,12 +50,13 @@ pub enum CallEvent {
     /// is open. Probes in a row before the program looks are one event.
     Probed,
     /// A new call rings, to be shown: from the controller `controller`,
-    /// whose frames come from `source`.
+    /// whose frames come from `source`, with what its Ring says of it.
     Ring {
         controller: EntityId,
         source: MacAddress,
         call_id: u64,
         name: String,
+        flags: RingFlags,
     },
 }
 
@@ -109,6 +112,7 @@ impl Entity {
             CallMessageType::PROBE => {
                 let mut flags = CallFlags::TAKES_CALLS;
                 flags.set(CallFlags::APP_OPEN, settings.app_open);
+                flags.set(CallFlags::PREVIEW, settings.previews);
                 let name = if check_name(&settings.name).is_ok() {
                     settings.name.as_str()
                 } else {
@@ -126,7 +130,7 @@ impl Entity {
                     source,
                     command.header.controller_entity_id,
                     message.call_id,
-                    ring.name,
+                    ring,
                 ),
                 Err(_) => CallStatus::BAD_ARGUMENTS,
             },
@@ -150,7 +154,7 @@ impl Entity {
         source: MacAddress,
         controller: EntityId,
         call_id: u64,
-        name: &str,
+        ring: Ring<'_>,
     ) -> CallStatus {
         let calls = &mut self.calls;
         let since = |at: Instant| now.saturating_duration_since(at);
@@ -181,7 +185,8 @@ impl Entity {
             controller,
             source,
             call_id,
-            name: name.into(),
+            name: ring.name.into(),
+            flags: ring.flags,
         });
         CallStatus::SUCCESS
     }

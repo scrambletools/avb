@@ -4,6 +4,7 @@
 use atdecc::aecp::{AecpMessageType, VendorUniquePdu};
 use atdecc::call::{
     self, CALL_VERSION, CallFlags, CallMessage, CallMessageType, CallStatus, ProbeAnswer, Ring,
+    RingFlags,
 };
 use atdecc::entity::{CallEvent, CallSettings, ClockQuality, EndpointModel, Entity};
 use atdecc::{ClockIdentity, EntityId, EntityModelId, Instant, MacAddress};
@@ -69,8 +70,26 @@ fn send(
 }
 
 fn ring(entity: &mut Entity, millis: u64, controller: EntityId, call_id: u64) -> CallStatus {
+    ring_with(entity, millis, controller, call_id, &[])
+}
+
+/// A Ring whose fields are the name "Kitchen Pi" and then `flags`, the
+/// octet a version 2 peer leaves out.
+fn ring_with(
+    entity: &mut Entity,
+    millis: u64,
+    controller: EntityId,
+    call_id: u64,
+    flags: &[u8],
+) -> CallStatus {
     let mut fields = [0; Ring::MAX_LEN];
-    let length = Ring { name: "Kitchen Pi" }.encode(&mut fields).unwrap();
+    let ring = Ring {
+        name: "Kitchen Pi",
+        flags: RingFlags::empty(),
+    };
+    let length = ring.encode(&mut fields).unwrap() - 1;
+    fields[length..length + flags.len()].copy_from_slice(flags);
+    let length = length + flags.len();
     let message = CallMessage {
         data: &fields[..length],
         ..CallMessage::new(CallMessageType::RING, call_id)
@@ -85,6 +104,7 @@ fn settings(app_open: bool) -> Option<CallSettings> {
     Some(CallSettings {
         name: "Desk".into(),
         app_open,
+        previews: false,
     })
 }
 
@@ -130,6 +150,36 @@ fn a_probe_gets_its_name_and_whether_the_app_is_open() {
 }
 
 #[test]
+fn an_app_with_previews_says_so_and_a_ring_s_flags_reach_it() {
+    let mut entity = entity();
+    entity.set_call(Some(CallSettings {
+        previews: true,
+        ..settings(true).unwrap()
+    }));
+    let probe = CallMessage::new(CallMessageType::PROBE, 0);
+    let (_, payload) = send(&mut entity, 0, CALLER, &probe);
+    let answer = ProbeAnswer::decode(&payload[12..]).unwrap();
+    let all = CallFlags::TAKES_CALLS
+        .union(CallFlags::APP_OPEN)
+        .union(CallFlags::PREVIEW);
+    assert_eq!(answer.flags, all);
+    assert_eq!(entity.poll_call_event(), Some(CallEvent::Probed));
+    let flags = RingFlags::PREVIEW_OK.union(RingFlags::AUDIO_ONLY);
+    assert_eq!(
+        ring_with(&mut entity, 10, CALLER, 1, &[flags.bits()]),
+        CallStatus::SUCCESS
+    );
+    assert!(matches!(
+        entity.poll_call_event(),
+        Some(CallEvent::Ring { flags: got, .. }) if got == flags
+    ));
+    // Preview goes between the apps' controllers, so the entity has none.
+    let preview = CallMessage::new(CallMessageType::PREVIEW, 1);
+    let (status, _) = send(&mut entity, 20, CALLER, &preview);
+    assert_eq!(CallStatus(status), CallStatus::NOT_IMPLEMENTED);
+}
+
+#[test]
 fn a_call_rings_once_and_rings_too_soon_are_turned_away() {
     let mut entity = entity();
     entity.set_call(settings(false));
@@ -141,6 +191,7 @@ fn a_call_rings_once_and_rings_too_soon_are_turned_away() {
             source: CALLER_MAC,
             call_id: 1,
             name: "Kitchen Pi".into(),
+            flags: RingFlags::empty(),
         })
     );
     // Sent again, as when the response was lost: answered, not rung.
