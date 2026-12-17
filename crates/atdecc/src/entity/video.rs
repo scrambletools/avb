@@ -1,5 +1,5 @@
-//! Video streams as IEEE 1722.1-2021 describes them: a VIDEO_UNIT (7.2.4) with a stream port per
-//! video stream, a VIDEO_CLUSTER (7.2.17) per codec the stream carries, and a VIDEO_MAP (7.2.20),
+//! Video streams as IEEE 1722.1-2021 describes them: VIDEO_UNITs (7.2.4), each stream's port on the
+//! unit its model names, a VIDEO_CLUSTER (7.2.17) per codec the stream carries, and a VIDEO_MAP (7.2.20),
 //! or GET_VIDEO_MAP (7.4.47) where a stream carries more than one codec.
 
 use alloc::vec::Vec;
@@ -123,6 +123,8 @@ pub struct VideoChange {
 pub(crate) struct VideoPort {
     pub(crate) input: bool,
     pub(crate) stream: u16,
+    /// Its VIDEO_UNIT's index.
+    pub(crate) unit: u16,
     pub(crate) clusters: Vec<VideoCluster>,
 }
 
@@ -134,24 +136,47 @@ pub(crate) struct Place {
     pub(crate) map: Option<u16>,
 }
 
-/// The entity's video streams, inputs first, each in stream order.
+/// The entity's video streams, inputs first, each way's by unit, then in stream order.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Video {
     pub(crate) ports: Vec<VideoPort>,
 }
 
 impl Video {
-    pub(crate) fn set(&mut self, input: bool, stream: u16, clusters: Vec<VideoCluster>) {
+    pub(crate) fn set(&mut self, input: bool, stream: u16, unit: u16, clusters: Vec<VideoCluster>) {
         self.ports
             .retain(|port| !(port.input == input && port.stream == stream));
         if !clusters.is_empty() {
             self.ports.push(VideoPort {
                 input,
                 stream,
+                unit,
                 clusters,
             });
         }
-        self.ports.sort_by_key(|port| (!port.input, port.stream));
+        self.ports
+            .sort_by_key(|port| (!port.input, port.unit, port.stream));
+    }
+
+    /// How many VIDEO_UNITs it has: one for each unit index its streams name, none without video.
+    pub(crate) fn units(&self) -> u16 {
+        self.ports
+            .iter()
+            .map(|port| port.unit.saturating_add(1))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The VIDEO_CLUSTER index of the first cluster of stream input or output `stream`.
+    pub(crate) fn first_cluster(&self, input: bool, stream: u16) -> Option<u16> {
+        let mut base = 0u16;
+        for port in &self.ports {
+            if port.input == input && port.stream == stream {
+                return Some(base);
+            }
+            base += port.clusters.len() as u16;
+        }
+        None
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -273,21 +298,34 @@ pub(crate) fn current_size(cluster: &VideoCluster, current_format: StreamFormat)
     }
 }
 
-/// The VIDEO_UNIT, with `inputs` and `outputs` video stream ports after the audio ones.
-pub(crate) fn unit(places: &[Place], ports: &[VideoPort], audio: (u16, u16)) -> Vec<u8> {
-    let inputs = ports.iter().filter(|port| port.input).count() as u16;
-    let outputs = ports.len() as u16 - inputs;
+/// VIDEO_UNIT `index`, with its video stream ports, after the audio ones and those of the units before it.
+pub(crate) fn unit(
+    index: u16,
+    places: &[Place],
+    ports: &[VideoPort],
+    audio: (u16, u16),
+) -> Vec<u8> {
+    let count = |input: bool| {
+        ports
+            .iter()
+            .filter(|port| port.input == input && port.unit == index)
+            .count() as u16
+    };
     let first = |input: bool| {
+        let before = ports
+            .iter()
+            .filter(|port| port.input == input && port.unit < index)
+            .count() as u16;
+        let audio = if input { audio.0 } else { audio.1 };
         ports
             .iter()
             .zip(places)
-            .find(|(port, _)| port.input == input)
-            .map_or(if input { audio.0 } else { audio.1 }, |(_, place)| {
-                place.port
-            })
+            .find(|(port, _)| port.input == input && port.unit == index)
+            .map_or(audio + before, |(_, place)| place.port)
     };
-    let mut out = Out::new(DescriptorType::VIDEO_UNIT, 0);
-    out.name("Video")
+    let (inputs, outputs) = (count(true), count(false));
+    let mut out = Out::new(DescriptorType::VIDEO_UNIT, index);
+    out.name(&super::model::unit_name("Video", index))
         .u16(NO_STRING)
         .u16(0) // clock_domain_index
         .u16(inputs)
@@ -318,10 +356,11 @@ pub(crate) fn port(input: bool, place: Place, port: &VideoPort) -> Vec<u8> {
     out.0
 }
 
-/// A VIDEO_CLUSTER at `index`, of a stream now in `current_format`.
+/// A VIDEO_CLUSTER at `index`, of a stream on VIDEO_UNIT `unit` now in `current_format`.
 pub(crate) fn cluster(
     index: u16,
     input: bool,
+    unit: u16,
     cluster: &VideoCluster,
     current_format: StreamFormat,
 ) -> Vec<u8> {
@@ -340,7 +379,7 @@ pub(crate) fn cluster(
     let (signal_type, signal_index, block_latency) = if input {
         (DescriptorType::INVALID, 0, 0)
     } else {
-        (DescriptorType::VIDEO_UNIT, 0, cluster.path_latency)
+        (DescriptorType::VIDEO_UNIT, unit, cluster.path_latency)
     };
     let color = cluster.format.color_space();
     let mut out = Out::new(DescriptorType::VIDEO_CLUSTER, index);
@@ -425,7 +464,7 @@ mod tests {
             Vec::from([30, 15]),
             33_333_333,
         );
-        let octets = cluster(2, false, &mjpeg, mjpeg_720p());
+        let octets = cluster(2, false, 0, &mjpeg, mjpeg_720p());
         let u16_at = |at: usize| u16::from_be_bytes([octets[at], octets[at + 1]]);
         let u32_at = |at: usize| u32::from_be_bytes(octets[at..at + 4].try_into().unwrap());
         assert_eq!(u16_at(0), DescriptorType::VIDEO_CLUSTER.0);
@@ -447,7 +486,7 @@ mod tests {
         // The stream's 1080p MJPEG format is the size the cluster states.
         let mjpeg_1080p = StreamFormat(0x0302_0080_0001_f087);
         assert_eq!(u32_at(107), frame_size((1280, 720)));
-        let octets = cluster(2, false, &mjpeg, mjpeg_1080p);
+        let octets = cluster(2, false, 0, &mjpeg, mjpeg_1080p);
         assert_eq!(
             u32::from_be_bytes(octets[107..111].try_into().unwrap()),
             0x0780_0438
@@ -479,8 +518,8 @@ mod tests {
             Vec::from([30]),
             0,
         );
-        video.set(false, 3, Vec::from([mjpeg.clone(), h264.clone()]));
-        video.set(true, 1, Vec::from([mjpeg]));
+        video.set(false, 3, 0, Vec::from([mjpeg.clone(), h264.clone()]));
+        video.set(true, 1, 0, Vec::from([mjpeg]));
         let places = video.places(2, 1);
         assert!(video.ports[0].input);
         assert_eq!(
@@ -506,7 +545,7 @@ mod tests {
             current_cluster(&video.ports[1], StreamFormat(0x0302_0100_0000_0000)),
             1
         );
-        let unit = unit(&places, &video.ports, (2, 1));
+        let unit = unit(0, &places, &video.ports, (2, 1));
         assert_eq!(unit.len(), UNIT_LENGTH);
         assert_eq!(&unit[72..80], &[0, 1, 0, 2, 0, 1, 0, 1]);
     }

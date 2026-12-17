@@ -38,6 +38,7 @@ fn stream(name: &str) -> StreamModel {
         formats: vec![AAF_48K_8CH],
         current_format: AAF_48K_8CH,
         channels: 8,
+        unit: 0,
     }
 }
 
@@ -331,8 +332,8 @@ fn a_probe_answer_carries_the_streams_vlan() {
 }
 
 /// Stopping and starting a stream are sent as AEM commands for the
-/// stream named, and finish with the entity's answer: this entity does
-/// not implement them.
+/// stream named, and finish with the entity's answer: an output has
+/// none to stop or start (AVB Core §5.4).
 #[test]
 fn streaming_commands_finish_with_the_answer() {
     let mut network = Network::new();
@@ -346,7 +347,7 @@ fn streaming_commands_finish_with_the_answer() {
         .controller
         .start_streaming(now, TALKER, DescriptorType::STREAM_OUTPUT, 0);
     network.run(1000);
-    let refused = Outcome::Refused(Refusal::Aem(AemStatus::NOT_IMPLEMENTED));
+    let refused = Outcome::Refused(Refusal::Aem(AemStatus::NOT_SUPPORTED));
     for command in [stop, start] {
         assert!(
             network
@@ -1013,6 +1014,7 @@ fn a_media_clock_stream_has_no_port_and_keeps_its_rate() {
             formats: vec![CRF_48K],
             current_format: CRF_48K,
             channels: 0,
+            unit: 0,
         },
     );
     let clock_stream = StreamId(0x9c6b_0030_9a2b_0001);
@@ -1073,6 +1075,7 @@ fn a_media_clock_input_is_a_clock_source() {
         formats: vec![CRF_48K],
         current_format: CRF_48K,
         channels: 0,
+        unit: 0,
     });
     model.clock_source_inputs = vec![1];
     let mut listener = Entity::new(model, &[]);
@@ -1144,6 +1147,7 @@ fn a_video_input_takes_video_and_has_no_audio_port() {
         formats: vec![H264, MJPEG_640_480],
         current_format: H264,
         channels: 0,
+        unit: 0,
     });
     let mut listener = Entity::new(model, &[]);
     listener.start(network.now);
@@ -1209,6 +1213,7 @@ fn a_video_output_is_described_by_its_clusters() {
         formats: vec![MJPEG_720P, H264],
         current_format: MJPEG_720P,
         channels: 0,
+        unit: 0,
     });
     let mut talker = Entity::new(
         model,
@@ -1349,6 +1354,7 @@ fn a_video_outputs_default_transit_is_50_ms() {
         formats: vec![MJPEG_720P],
         current_format: MJPEG_720P,
         channels: 0,
+        unit: 0,
     });
     let mut talker = Entity::new(
         model,
@@ -2174,12 +2180,23 @@ fn an_entity_unlocking_itself_tells_its_registered_controllers() {
     let entity = lock_entity(DescriptorType::ENTITY, false);
     let lock = aem(&mut listener, start, FIRST, Aem::LOCK_ENTITY, &entity);
     assert_eq!(lock.status, AemStatus::SUCCESS);
-    // Renewed half a minute in, it holds a minute from then.
+    let locks = |answers: Vec<Answer>| {
+        answers
+            .into_iter()
+            .filter(|answer| answer.command_type == Aem::LOCK_ENTITY)
+            .count()
+    };
+    // Renewed half a minute in, it holds a minute from then; SECOND keeps
+    // talking, as a registered controller answers CONTROLLER_AVAILABLE.
     let renewed = start + Duration::from_secs(30);
     let lock = aem(&mut listener, renewed, FIRST, Aem::LOCK_ENTITY, &entity);
     assert_eq!(lock.status, AemStatus::SUCCESS);
+    for at in [30, 60] {
+        let now = start + Duration::from_secs(at);
+        aem(&mut listener, now, SECOND, Aem::ENTITY_AVAILABLE, &[]);
+    }
     listener.handle_timeout(start + Duration::from_secs(60));
-    assert!(aem_answers(&mut listener).is_empty());
+    assert_eq!(locks(aem_answers(&mut listener)), 0);
     let unlocking = renewed + Duration::from_secs(60);
     listener.handle_timeout(unlocking);
 
@@ -2925,4 +2942,707 @@ fn audio_clusters_state_their_latency() {
     let u32_at = |at: usize| u32::from_be_bytes(cluster[4 + at..8 + at].try_into().unwrap());
     assert_eq!(u16_at(70), 0x0002, "signal_type: AUDIO_UNIT");
     assert_eq!((u32_at(76), u32_at(80)), (2_500_000, 2_500_000));
+}
+
+/// The answers `entity` sent of `command_type`, unsolicited or not.
+fn answers_of(entity: &mut Entity, command_type: atdecc::AemCommandType) -> Vec<Answer> {
+    aem_answers(entity)
+        .into_iter()
+        .filter(|answer| answer.command_type == command_type)
+        .collect()
+}
+
+/// The AEM frames `entity` sent: to where, their header and command, and whether unsolicited.
+fn aem_frames(entity: &mut Entity) -> Vec<(MacAddress, AecpHeader, atdecc::AemCommandType, bool)> {
+    std::iter::from_fn(|| entity.poll_transmit())
+        .filter_map(|(destination, bytes)| {
+            let pdu = atdecc::AemPdu::decode(&bytes).ok()?;
+            Some((destination, pdu.header, pdu.command_type, pdu.unsolicited))
+        })
+        .collect()
+}
+
+/// Sends `entity` an AEM command, leaving all it sends to be read.
+fn send_aem(
+    entity: &mut Entity,
+    now: Instant,
+    (controller, mac): (EntityId, MacAddress),
+    command_type: atdecc::AemCommandType,
+    payload: &[u8],
+) {
+    let command = atdecc::AemPdu {
+        header: AecpHeader {
+            message_type: AecpMessageType::AEM_COMMAND,
+            status: 0,
+            target_entity_id: entity.model().entity_id,
+            controller_entity_id: controller,
+            sequence_id: 9,
+        },
+        unsolicited: false,
+        controller_request: false,
+        command_type,
+        payload,
+    };
+    let mut out = [0; 1500];
+    let length = command.encode(&mut out).unwrap();
+    entity.handle_frame(now, mac, &out[..length]);
+}
+
+/// A registered controller that says nothing for 30 s is asked whether it
+/// is there, twice, and dropped if it does not answer; one that answers
+/// stays (AVB Core §5.3).
+#[test]
+fn a_silent_controller_is_asked_and_dropped_unless_it_answers() {
+    use atdecc::AemCommandType as Aem;
+
+    let mut talker = Entity::new(model(TALKER, "Talker", true), &[(STREAM, DESTINATION)]);
+    talker.start(Instant::ZERO);
+    let start = Instant::ZERO;
+    let register = Aem::REGISTER_UNSOLICITED_NOTIFICATION;
+    for controller in [FIRST, SECOND] {
+        aem(&mut talker, start, controller, register, &[0; 4]);
+    }
+    let quiet = start + Duration::from_secs(30);
+    assert!(talker.poll_timeout().is_some_and(|at| at <= quiet));
+    talker.handle_timeout(quiet);
+    let asked: Vec<(MacAddress, AecpHeader)> = aem_frames(&mut talker)
+        .into_iter()
+        .filter(|(_, header, command, _)| {
+            *command == Aem::CONTROLLER_AVAILABLE
+                && header.message_type == AecpMessageType::AEM_COMMAND
+        })
+        .map(|(destination, header, _, _)| (destination, header))
+        .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    for (destination, header) in &asked {
+        assert_eq!(header.controller_entity_id, TALKER);
+        let expected = if header.target_entity_id == FIRST.0 {
+            FIRST.1
+        } else {
+            SECOND.1
+        };
+        assert_eq!(*destination, expected);
+    }
+    // FIRST answers; SECOND never does, and is asked once more.
+    let (_, header) = asked
+        .iter()
+        .find(|(_, header)| header.target_entity_id == FIRST.0)
+        .unwrap();
+    let answer = atdecc::AemPdu {
+        header: AecpHeader {
+            message_type: AecpMessageType::AEM_RESPONSE,
+            ..*header
+        },
+        unsolicited: false,
+        controller_request: false,
+        command_type: Aem::CONTROLLER_AVAILABLE,
+        payload: &[],
+    };
+    let mut out = [0; 64];
+    let length = answer.encode(&mut out).unwrap();
+    talker.handle_frame(quiet, FIRST.1, &out[..length]);
+    let again = quiet + Duration::from_millis(250);
+    talker.handle_timeout(again);
+    let asked: Vec<EntityId> = aem_frames(&mut talker)
+        .into_iter()
+        .filter(|(_, _, command, _)| *command == Aem::CONTROLLER_AVAILABLE)
+        .map(|(_, header, _, _)| header.target_entity_id)
+        .collect();
+    assert_eq!(asked, [SECOND.0]);
+    talker.handle_timeout(again + Duration::from_millis(250));
+    // Only FIRST hears a change now.
+    talker.set_output_reservation(
+        0,
+        OutputReservation {
+            ready_listeners: 1,
+            registering: true,
+        },
+    );
+    let told: Vec<EntityId> = answers_of(&mut talker, Aem::GET_STREAM_INFO)
+        .into_iter()
+        .filter(|answer| answer.unsolicited)
+        .map(|answer| answer.controller)
+        .collect();
+    assert_eq!(told, [FIRST.0]);
+}
+
+/// The real controller answers CONTROLLER_AVAILABLE, so it stays
+/// registered however long it is quiet.
+#[test]
+fn a_controller_that_answers_stays_registered() {
+    let mut network = Network::new();
+    network.controller.discover(None);
+    network.run(3000);
+    network.entity_events.clear();
+    network.run(95_000);
+    let now = network.now;
+    network.talker.set_output_reservation(
+        0,
+        OutputReservation {
+            ready_listeners: 1,
+            registering: true,
+        },
+    );
+    let told = answers_of(&mut network.talker, atdecc::AemCommandType::GET_STREAM_INFO);
+    assert!(
+        told.iter().any(|answer| answer.unsolicited),
+        "still registered at {now:?}"
+    );
+}
+
+/// Each registered controller's notifications count their own sequence
+/// IDs, and a controller's own change is not told back to it (AVB Core
+/// §5.3).
+#[test]
+fn each_controller_hears_its_own_sequence() {
+    use atdecc::AemCommandType as Aem;
+
+    let mut talker = Entity::new(model(TALKER, "Talker", true), &[(STREAM, DESTINATION)]);
+    talker.start(Instant::ZERO);
+    let now = Instant::ZERO;
+    let register = Aem::REGISTER_UNSOLICITED_NOTIFICATION;
+    aem(&mut talker, now, FIRST, register, &[0; 4]);
+    let name = |text: &str| {
+        let mut payload = vec![0; 8 + 64];
+        payload[..2].copy_from_slice(&DescriptorType::ENTITY.0.to_be_bytes());
+        payload[8..8 + text.len()].copy_from_slice(text.as_bytes());
+        payload
+    };
+    // FIRST's change before SECOND registers, then two of SECOND's and one of FIRST's.
+    send_aem(&mut talker, now, FIRST, Aem::SET_NAME, &name("One"));
+    aem(&mut talker, now, SECOND, register, &[0; 4]);
+    for text in ["Two", "Three"] {
+        send_aem(&mut talker, now, SECOND, Aem::SET_NAME, &name(text));
+    }
+    send_aem(&mut talker, now, FIRST, Aem::SET_NAME, &name("Four"));
+    let frames = aem_frames(&mut talker);
+    let sequences = |controller: EntityId| -> Vec<u16> {
+        frames
+            .iter()
+            .filter(|(_, header, command, unsolicited)| {
+                *unsolicited
+                    && *command == Aem::SET_NAME
+                    && header.controller_entity_id == controller
+            })
+            .map(|(_, header, _, _)| header.sequence_id)
+            .collect()
+    };
+    assert_eq!(sequences(FIRST.0), [1, 2]);
+    assert_eq!(sequences(SECOND.0), [1]);
+}
+
+/// Reading notifies no one, a change only once it changes something, and
+/// locking and unlocking are told to the others (AVB Core §5.3).
+#[test]
+fn only_changes_are_notified() {
+    use atdecc::AemCommandType as Aem;
+
+    let mut talker = Entity::new(model(TALKER, "Talker", true), &[(STREAM, DESTINATION)]);
+    talker.start(Instant::ZERO);
+    let now = Instant::ZERO;
+    let register = Aem::REGISTER_UNSOLICITED_NOTIFICATION;
+    for controller in [FIRST, SECOND] {
+        aem(&mut talker, now, controller, register, &[0; 4]);
+    }
+    let unsolicited = |talker: &mut Entity| {
+        aem_answers(talker)
+            .into_iter()
+            .filter(|answer| answer.unsolicited)
+            .map(|answer| (answer.controller, answer.command_type))
+            .collect::<Vec<_>>()
+    };
+    let name = [0, 0, 0, 0, 0, 0, 0, 0];
+    send_aem(&mut talker, now, FIRST, Aem::GET_NAME, &name);
+    let rate = [0x00, 0x02, 0, 0];
+    send_aem(&mut talker, now, FIRST, Aem::GET_SAMPLING_RATE, &rate);
+    let source = [0x00, 0x24, 0, 0];
+    send_aem(&mut talker, now, FIRST, Aem::GET_CLOCK_SOURCE, &source);
+    assert_eq!(unsolicited(&mut talker), []);
+    // The rate it has already.
+    let same = [0x00, 0x02, 0, 0, 0, 0, 0xbb, 0x80];
+    send_aem(&mut talker, now, FIRST, Aem::SET_SAMPLING_RATE, &same);
+    assert_eq!(unsolicited(&mut talker), []);
+    let lock = lock_entity(DescriptorType::ENTITY, false);
+    send_aem(&mut talker, now, FIRST, Aem::LOCK_ENTITY, &lock);
+    assert_eq!(unsolicited(&mut talker), [(SECOND.0, Aem::LOCK_ENTITY)]);
+    // Renewing changes nothing; unlocking does.
+    send_aem(&mut talker, now, FIRST, Aem::LOCK_ENTITY, &lock);
+    assert_eq!(unsolicited(&mut talker), []);
+    let unlock = lock_entity(DescriptorType::ENTITY, true);
+    send_aem(&mut talker, now, FIRST, Aem::LOCK_ENTITY, &unlock);
+    assert_eq!(unsolicited(&mut talker), [(SECOND.0, Aem::LOCK_ENTITY)]);
+}
+
+/// The entity has one configuration, 0: GET_CONFIGURATION names it and
+/// SET_CONFIGURATION takes nothing else, nor anything while a stream runs
+/// (AVB Core §5.4).
+#[test]
+fn an_entity_keeps_its_one_configuration() {
+    use atdecc::AemCommandType as Aem;
+
+    let mut listener = Entity::new(model(LISTENER, "Listener", false), &[]);
+    listener.start(Instant::ZERO);
+    let now = Instant::ZERO;
+    let get = aem(&mut listener, now, FIRST, Aem::GET_CONFIGURATION, &[]);
+    assert_eq!(
+        (get.status, get.payload.as_slice()),
+        (AemStatus::SUCCESS, &[0u8; 4][..])
+    );
+    let set = |listener: &mut Entity, configuration: u8| {
+        aem(
+            listener,
+            now,
+            FIRST,
+            Aem::SET_CONFIGURATION,
+            &[0, 0, 0, configuration],
+        )
+        .status
+    };
+    assert_eq!(set(&mut listener, 0), AemStatus::SUCCESS);
+    assert_eq!(set(&mut listener, 1), AemStatus::BAD_ARGUMENTS);
+    bind(&mut listener, now);
+    assert_eq!(set(&mut listener, 0), AemStatus::STREAM_IS_RUNNING);
+}
+
+/// Binds `listener`'s input 0 to the talker's output 0, for FIRST.
+fn bind(listener: &mut Entity, now: Instant) {
+    let status = bind_command(listener, now, AcmpMessageType::BIND_RX_COMMAND, FIRST);
+    assert_eq!(status, AcmpStatus::SUCCESS);
+    while listener.poll_transmit().is_some() {}
+}
+
+/// STOP_STREAMING holds a bound input's stream, STREAMING_WAIT set, and
+/// START_STREAMING lets it go on; the program and the other controllers
+/// hear each, and an output has neither (AVB Core §5.4).
+#[test]
+fn a_bound_input_stops_and_starts() {
+    use atdecc::AemCommandType as Aem;
+
+    let mut listener = Entity::new(model(LISTENER, "Listener", false), &[]);
+    listener.start(Instant::ZERO);
+    let now = Instant::ZERO;
+    aem(
+        &mut listener,
+        now,
+        SECOND,
+        Aem::REGISTER_UNSOLICITED_NOTIFICATION,
+        &[0; 4],
+    );
+    let input = [0x00, 0x05, 0, 0];
+    // Unbound, it has nothing to stop.
+    let stop = aem(&mut listener, now, FIRST, Aem::STOP_STREAMING, &input);
+    assert_eq!(stop.status, AemStatus::SUCCESS);
+    bind(&mut listener, now);
+    while listener.poll_event().is_some() {}
+    let waiting = |listener: &mut Entity| {
+        let info = aem(
+            listener,
+            now,
+            FIRST,
+            Aem::GET_STREAM_INFO,
+            &[0x00, 0x05, 0, 0],
+        );
+        u32::from_be_bytes(info.payload[4..8].try_into().unwrap()) & 0x8 != 0
+    };
+    assert!(!waiting(&mut listener));
+    send_aem(&mut listener, now, FIRST, Aem::STOP_STREAMING, &input);
+    assert_eq!(
+        listener.poll_event(),
+        Some(EntityEvent::InputStreaming {
+            index: 0,
+            streaming: false
+        })
+    );
+    let answers = aem_answers(&mut listener);
+    let stopped = answers.iter().find(|answer| !answer.unsolicited).unwrap();
+    assert_eq!(
+        (stopped.command_type, stopped.status),
+        (Aem::STOP_STREAMING, AemStatus::SUCCESS)
+    );
+    let told: Vec<EntityId> = answers
+        .iter()
+        .filter(|answer| answer.unsolicited && answer.command_type == Aem::GET_STREAM_INFO)
+        .map(|answer| answer.controller)
+        .collect();
+    assert_eq!(told, [SECOND.0]);
+    assert!(waiting(&mut listener));
+    let start = aem(&mut listener, now, FIRST, Aem::START_STREAMING, &input);
+    assert_eq!(start.status, AemStatus::SUCCESS);
+    assert!(!waiting(&mut listener));
+    let missing = aem(
+        &mut listener,
+        now,
+        FIRST,
+        Aem::START_STREAMING,
+        &[0x00, 0x05, 0, 1],
+    );
+    assert_eq!(missing.status, AemStatus::NO_SUCH_DESCRIPTOR);
+}
+
+/// GET_DYNAMIC_INFO answers each GET it carries as that GET would, in
+/// order, as the controller encodes and reads them.
+#[test]
+fn dynamic_info_answers_each_get() {
+    use atdecc::AemCommandType as Aem;
+    use atdecc::aem::{DynamicQuery, dynamic_infos, encode_get_dynamic_info};
+
+    let mut talker = Entity::new(model(TALKER, "Talker", true), &[(STREAM, DESTINATION)]);
+    talker.start(Instant::ZERO);
+    let queries = [
+        DynamicQuery::Name {
+            descriptor_type: DescriptorType::ENTITY,
+            index: 0,
+            name_index: 0,
+        },
+        DynamicQuery::StreamFormat {
+            descriptor_type: DescriptorType::STREAM_OUTPUT,
+            index: 0,
+        },
+        DynamicQuery::SamplingRate {
+            descriptor_type: DescriptorType::AUDIO_UNIT,
+            index: 0,
+        },
+        DynamicQuery::ClockSource { domain: 0 },
+        DynamicQuery::StreamFormat {
+            descriptor_type: DescriptorType::STREAM_OUTPUT,
+            index: 9,
+        },
+    ];
+    let addressing = atdecc::aem::Addressing {
+        target: TALKER,
+        controller: FIRST.0,
+        sequence_id: 4,
+    };
+    let mut out = [0; 1500];
+    let length = encode_get_dynamic_info(addressing, 0, &queries, &mut out).unwrap();
+    talker.handle_frame(Instant::ZERO, FIRST.1, &out[..length]);
+    let answer = answers_of(&mut talker, Aem::GET_DYNAMIC_INFO).remove(0);
+    assert_eq!(answer.status, AemStatus::SUCCESS);
+    let infos: Vec<_> = dynamic_infos(&answer.payload).collect();
+    assert_eq!(infos.len(), 5);
+    assert_eq!(&infos[0].data[8..14], b"Talker");
+    assert_eq!(infos[1].data[4..12], AAF_48K_8CH.0.to_be_bytes());
+    assert_eq!(infos[2].data[4..8], 48_000u32.to_be_bytes());
+    assert_eq!(infos[3].command_type, Aem::GET_CLOCK_SOURCE);
+    assert_eq!(infos[3].data[4..6], [0, 0]);
+    assert_eq!(infos[4].status, AemStatus::NO_SUCH_DESCRIPTOR);
+    assert!(
+        infos[..4]
+            .iter()
+            .all(|info| info.status == AemStatus::SUCCESS)
+    );
+}
+
+/// Every name its descriptors have is read and set, kept over the
+/// descriptor's, and listed for the program to keep (AVB Core §5.1, §5.4).
+#[test]
+fn every_name_is_read_and_set() {
+    use atdecc::AemCommandType as Aem;
+
+    let mut talker = Entity::new(model(TALKER, "Talker", true), &[(STREAM, DESTINATION)]);
+    talker.start(Instant::ZERO);
+    let now = Instant::ZERO;
+    let name = |descriptor: DescriptorType, index: u16, name_index: u16, text: &str| {
+        let mut payload = vec![0; 8 + 64];
+        payload[..2].copy_from_slice(&descriptor.0.to_be_bytes());
+        payload[2..4].copy_from_slice(&index.to_be_bytes());
+        payload[4..6].copy_from_slice(&name_index.to_be_bytes());
+        payload[8..8 + text.len()].copy_from_slice(text.as_bytes());
+        payload
+    };
+    let read = |talker: &mut Entity, descriptor: DescriptorType, index: u16, name_index: u16| {
+        let answer = aem(
+            talker,
+            now,
+            FIRST,
+            Aem::GET_NAME,
+            &name(descriptor, index, name_index, "")[..8],
+        );
+        let text = answer.payload.get(8..).map(|field| {
+            String::from_utf8_lossy(field)
+                .trim_end_matches('\0')
+                .to_string()
+        });
+        (answer.status, text)
+    };
+    assert_eq!(
+        read(&mut talker, DescriptorType::AUDIO_UNIT, 0, 0),
+        (AemStatus::SUCCESS, Some("Audio".into()))
+    );
+    assert_eq!(
+        read(&mut talker, DescriptorType::CLOCK_DOMAIN, 0, 0),
+        (AemStatus::SUCCESS, Some("Clock Domain".into()))
+    );
+    assert_eq!(
+        read(&mut talker, DescriptorType::AUDIO_UNIT, 0, 1).0,
+        AemStatus::BAD_ARGUMENTS
+    );
+    assert_eq!(
+        read(&mut talker, DescriptorType::AUDIO_UNIT, 1, 0).0,
+        AemStatus::NO_SUCH_DESCRIPTOR
+    );
+    assert_eq!(
+        read(&mut talker, DescriptorType::STREAM_PORT_OUTPUT, 0, 0).0,
+        AemStatus::NOT_SUPPORTED
+    );
+    let set = aem(
+        &mut talker,
+        now,
+        FIRST,
+        Aem::SET_NAME,
+        &name(DescriptorType::CLOCK_DOMAIN, 0, 0, "House clock"),
+    );
+    assert_eq!(set.status, AemStatus::SUCCESS);
+    assert_eq!(talker.poll_event(), Some(EntityEvent::NameChanged));
+    assert_eq!(
+        read(&mut talker, DescriptorType::CLOCK_DOMAIN, 0, 0),
+        (AemStatus::SUCCESS, Some("House clock".into()))
+    );
+    let (status, descriptor) = ask(
+        &mut talker,
+        Aem::READ_DESCRIPTOR,
+        &[0, 0, 0, 0, 0x00, 0x24, 0, 0],
+    );
+    assert_eq!(status, AemStatus::SUCCESS);
+    assert_eq!(&descriptor[8..19], b"House clock");
+    let kept: Vec<(DescriptorType, u16, String)> = talker
+        .descriptor_names()
+        .map(|(descriptor, index, name)| (descriptor, index, name.to_string()))
+        .collect();
+    assert_eq!(
+        kept,
+        [(DescriptorType::CLOCK_DOMAIN, 0, "House clock".to_string())]
+    );
+    // A new entity takes it back.
+    let mut again = Entity::new(model(TALKER, "Talker", true), &[(STREAM, DESTINATION)]);
+    again.restore_name(DescriptorType::CLOCK_DOMAIN, 0, "House clock");
+    assert_eq!(
+        read(&mut again, DescriptorType::CLOCK_DOMAIN, 0, 0),
+        (AemStatus::SUCCESS, Some("House clock".into()))
+    );
+}
+
+/// A stream input states a buffer_length of at least 2 126 000 ns, or what
+/// the program says it buffers (AVB Core §5.1).
+#[test]
+fn an_input_states_its_buffer_length() {
+    use atdecc::AemCommandType as Aem;
+
+    let mut listener = Entity::new(model(LISTENER, "Listener", false), &[]);
+    let buffer_length = |listener: &mut Entity| {
+        let answer = aem(
+            listener,
+            Instant::ZERO,
+            FIRST,
+            Aem::READ_DESCRIPTOR,
+            &[0, 0, 0, 0, 0x00, 0x05, 0, 0],
+        );
+        u32::from_be_bytes(answer.payload[4 + 128..4 + 132].try_into().unwrap())
+    };
+    assert_eq!(buffer_length(&mut listener), 2_126_000);
+    listener.set_buffer_length(0, 60_000_000);
+    assert_eq!(buffer_length(&mut listener), 60_000_000);
+    listener.set_buffer_length(0, 1_000);
+    assert_eq!(buffer_length(&mut listener), 2_126_000);
+}
+
+/// An entity says it supports the SR classes its streams' formats go in,
+/// class A only where one does (AVB Core §5.1).
+#[test]
+fn an_entity_states_the_classes_of_its_formats() {
+    let capabilities = |model: EndpointModel| {
+        let entity = Entity::new(model, &[(STREAM, DESTINATION)]);
+        let mut talker = entity;
+        talker.start(Instant::ZERO);
+        talker.handle_timeout(Instant::ZERO + Duration::from_secs(1));
+        let adpdu = std::iter::from_fn(|| talker.poll_transmit())
+            .find_map(|(_, bytes)| Adpdu::decode(&bytes).ok())
+            .unwrap();
+        adpdu.entity_capabilities
+    };
+    let class_a = capabilities(model(TALKER, "Talker", true));
+    assert!(class_a.contains(EntityCapabilities::CLASS_A_SUPPORTED));
+    assert!(!class_a.contains(EntityCapabilities::CLASS_B_SUPPORTED));
+    let mut video = model(TALKER, "Talker", true);
+    let mjpeg = StreamFormat(0x0302_0080_0001_a05a);
+    video.outputs[0] = StreamModel {
+        name: "Camera".into(),
+        formats: vec![mjpeg],
+        current_format: mjpeg,
+        channels: 0,
+        unit: 0,
+    };
+    let class_b = capabilities(video);
+    assert!(!class_b.contains(EntityCapabilities::CLASS_A_SUPPORTED));
+    assert!(class_b.contains(EntityCapabilities::CLASS_B_SUPPORTED));
+}
+
+/// Audio streams on another unit index get an AUDIO_UNIT of their own,
+/// their ports following those of the units before (Basic Video BV-62).
+#[test]
+fn audio_streams_sit_on_the_unit_they_name() {
+    use atdecc::AemCommandType as Aem;
+
+    let mut model = model(TALKER, "Talker", true);
+    model.outputs.push(StreamModel {
+        unit: 1,
+        ..stream("Playback")
+    });
+    model.outputs.push(stream("Call"));
+    let mut talker = Entity::new(
+        model,
+        &[
+            (STREAM, DESTINATION),
+            (STREAM, DESTINATION),
+            (STREAM, DESTINATION),
+        ],
+    );
+    let read = |talker: &mut Entity, descriptor: DescriptorType, index: u16| {
+        let mut payload = [0; 8];
+        payload[4..6].copy_from_slice(&descriptor.0.to_be_bytes());
+        payload[6..8].copy_from_slice(&index.to_be_bytes());
+        let answer = aem(talker, Instant::ZERO, FIRST, Aem::READ_DESCRIPTOR, &payload);
+        (answer.status, answer.payload[4..].to_vec())
+    };
+    let u16_at = |octets: &[u8], at: usize| u16::from_be_bytes([octets[at], octets[at + 1]]);
+    let (_, configuration) = read(&mut talker, DescriptorType::CONFIGURATION, 0);
+    let counts = u16_at(&configuration, 70);
+    let units = (0..usize::from(counts))
+        .map(|at| {
+            (
+                u16_at(&configuration, 74 + 4 * at),
+                u16_at(&configuration, 76 + 4 * at),
+            )
+        })
+        .find(|(kind, _)| *kind == DescriptorType::AUDIO_UNIT.0);
+    assert_eq!(units, Some((DescriptorType::AUDIO_UNIT.0, 2)));
+    // Unit 0 has outputs 0 and 2 as ports 0 and 1; unit 1 has output 1 as port 2.
+    let (_, first) = read(&mut talker, DescriptorType::AUDIO_UNIT, 0);
+    assert_eq!((u16_at(&first, 76), u16_at(&first, 78)), (2, 0));
+    let (_, second) = read(&mut talker, DescriptorType::AUDIO_UNIT, 1);
+    assert_eq!(&second[4..11], b"Audio 2");
+    assert_eq!((u16_at(&second, 76), u16_at(&second, 78)), (1, 2));
+    let (_, port) = read(&mut talker, DescriptorType::STREAM_PORT_OUTPUT, 2);
+    assert_eq!(
+        u16_at(&port, 14),
+        16,
+        "port 2's first cluster, after 16 channels"
+    );
+    let (_, map) = read(&mut talker, DescriptorType::AUDIO_MAP, 2);
+    assert_eq!(u16_at(&map, 8), 1, "port 2 maps output 1");
+    let (_, cluster) = read(&mut talker, DescriptorType::AUDIO_CLUSTER, 16);
+    assert_eq!(u16_at(&cluster, 72), 1, "its signal is AUDIO_UNIT 1");
+    let (status, _) = read(&mut talker, DescriptorType::AUDIO_UNIT, 2);
+    assert_eq!(status, AemStatus::NO_SUCH_DESCRIPTOR);
+    let rate = aem(
+        &mut talker,
+        Instant::ZERO,
+        FIRST,
+        Aem::GET_SAMPLING_RATE,
+        &[0x00, 0x02, 0, 1],
+    );
+    assert_eq!(rate.status, AemStatus::SUCCESS);
+}
+
+/// An entity taking over tells its registered controllers what differs
+/// from the one before, here a stream's name (AVB Core §5.3).
+#[test]
+fn a_rebuilt_entity_tells_what_changed() {
+    use atdecc::AemCommandType as Aem;
+
+    let mut earlier = Entity::new(model(TALKER, "Talker", true), &[(STREAM, DESTINATION)]);
+    earlier.start(Instant::ZERO);
+    let now = Instant::ZERO;
+    aem(
+        &mut earlier,
+        now,
+        FIRST,
+        Aem::REGISTER_UNSOLICITED_NOTIFICATION,
+        &[0; 4],
+    );
+    let mut renamed = model(TALKER, "Talker", true);
+    renamed.outputs[0].name = "Speakers".into();
+    let mut made = Entity::new(renamed, &[(STREAM, DESTINATION)]);
+    made.take_over(now, &earlier);
+    made.notify_changes(&earlier);
+    let told: Vec<Answer> = answers_of(&mut made, Aem::SET_NAME)
+        .into_iter()
+        .filter(|answer| answer.unsolicited)
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert_eq!(told[0].controller, FIRST.0);
+    assert_eq!(&told[0].payload[..4], &[0x00, 0x06, 0, 0]);
+    assert_eq!(&told[0].payload[8..16], b"Speakers");
+}
+
+/// Video outputs on another unit index get a VIDEO_UNIT of their own, whose
+/// clusters name it as their signal (Basic Video BV-62).
+#[test]
+fn video_streams_sit_on_the_unit_they_name() {
+    use atdecc::aecp::AemCommandType;
+    use atdecc::entity::{VideoCluster, VideoClusterFormat};
+
+    const MJPEG: StreamFormat = StreamFormat(0x0302_0080_0001_a05a);
+    let mut model = model(TALKER, "Talker", true);
+    for (name, unit) in [("Camera", 0), ("Screen", 1)] {
+        model.outputs.push(StreamModel {
+            name: name.into(),
+            formats: vec![MJPEG],
+            current_format: MJPEG,
+            channels: 0,
+            unit,
+        });
+    }
+    let mut talker = Entity::new(
+        model,
+        &[
+            (STREAM, DESTINATION),
+            (STREAM, DESTINATION),
+            (STREAM, DESTINATION),
+        ],
+    );
+    for stream in [1, 2] {
+        let cluster = VideoCluster::new(
+            VideoClusterFormat::MJPEG,
+            vec![(1280, 720)],
+            vec![30],
+            40_000_000,
+        );
+        talker.set_video_clusters(false, stream, vec![cluster]);
+    }
+    let read = |talker: &mut Entity, kind: DescriptorType, index: u16| {
+        let mut payload = vec![0, 0, 0, 0];
+        payload.extend_from_slice(&kind.0.to_be_bytes());
+        payload.extend_from_slice(&index.to_be_bytes());
+        let (status, answer) = ask(talker, AemCommandType::READ_DESCRIPTOR, &payload);
+        (
+            status,
+            answer.get(4..).map(<[u8]>::to_vec).unwrap_or_default(),
+        )
+    };
+    let u16_at = |octets: &[u8], at: usize| u16::from_be_bytes([octets[at], octets[at + 1]]);
+    let (_, configuration) = read(&mut talker, DescriptorType::CONFIGURATION, 0);
+    let units = (0..usize::from(u16_at(&configuration, 70)))
+        .map(|at| {
+            (
+                u16_at(&configuration, 74 + 4 * at),
+                u16_at(&configuration, 76 + 4 * at),
+            )
+        })
+        .find(|(kind, _)| *kind == DescriptorType::VIDEO_UNIT.0);
+    assert_eq!(units, Some((DescriptorType::VIDEO_UNIT.0, 2)));
+    let (_, first) = read(&mut talker, DescriptorType::VIDEO_UNIT, 0);
+    assert_eq!((u16_at(&first, 76), u16_at(&first, 78)), (1, 1));
+    let (_, second) = read(&mut talker, DescriptorType::VIDEO_UNIT, 1);
+    assert_eq!(&second[4..11], b"Video 2");
+    assert_eq!((u16_at(&second, 76), u16_at(&second, 78)), (1, 2));
+    let (_, cluster) = read(&mut talker, DescriptorType::VIDEO_CLUSTER, 1);
+    assert_eq!(
+        (u16_at(&cluster, 70), u16_at(&cluster, 72)),
+        (DescriptorType::VIDEO_UNIT.0, 1)
+    );
+    assert_eq!(
+        read(&mut talker, DescriptorType::VIDEO_UNIT, 2).0,
+        AemStatus::NO_SUCH_DESCRIPTOR
+    );
 }

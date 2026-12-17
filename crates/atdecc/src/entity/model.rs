@@ -3,9 +3,9 @@
 //! (IEEE 1722.1-2021, 7.2), with the current names, formats, sampling
 //! rate and clock source.
 //!
-//! One configuration with one audio unit, one AVB interface and one clock
-//! domain. Each audio stream has a stream port of its own on the audio
-//! unit, with an audio cluster of one channel for each of the stream's
+//! One configuration with one AVB interface, one clock domain and an
+//! audio unit for each unit index its audio streams name, at least one.
+//! Each audio stream has a stream port of its own on its audio unit, with an audio cluster of one channel for each of the stream's
 //! channels: an output's mapped to them by a static map, an input's by
 //! dynamic mappings controllers change, as Milan has inputs' (the entity
 //! keeps those); a media clock stream, CRF, has none. The clock sources are the internal clock, then the stream inputs
@@ -29,6 +29,10 @@ use crate::stream_format::StreamFormat;
 const NO_STRING: u16 = 0xffff;
 /// The audio cluster format of PCM samples (Table 7-37, MBLA).
 const MBLA: u8 = 0x40;
+/// The least `buffer_length` a stream input states, in nanoseconds (IEEE 1722-2016 4.3.3, AVB Core §5.1).
+pub const MIN_BUFFER_LENGTH: u32 = 2_126_000;
+/// Where a STREAM_INPUT's `buffer_length` sits in its descriptor (Table 7-7).
+pub(crate) const BUFFER_LENGTH_AT: usize = 128;
 /// The IDENTIFY control type (7.3.4, Avnu's OUI-24 90-E0-F0).
 pub const IDENTIFY_CONTROL_TYPE: u64 = 0x90e0_f000_0000_0001;
 /// CONTROL_LINEAR_UINT8 (Table 7-41).
@@ -45,6 +49,8 @@ pub struct StreamModel {
     pub current_format: StreamFormat,
     /// Its channels, each an audio cluster; none for a media clock.
     pub channels: u16,
+    /// The index of the AUDIO_UNIT, or for video the VIDEO_UNIT, its stream port is on: audio that accompanies the video of a VIDEO_UNIT is on the AUDIO_UNIT of the same index, audio that accompanies none on another (Basic Video BV-62).
+    pub unit: u16,
 }
 
 impl StreamModel {
@@ -246,6 +252,8 @@ pub(crate) struct Port {
     pub(crate) index: u16,
     /// The stream's index.
     pub(crate) stream: u16,
+    /// Its AUDIO_UNIT's index.
+    pub(crate) unit: u16,
     base_cluster: u16,
     /// Its channels, each a cluster.
     pub(crate) channels: u16,
@@ -260,16 +268,19 @@ impl EndpointModel {
         let mut cluster = 0;
         let mut map = 0;
         for (input, streams) in [(true, &self.inputs), (false, &self.outputs)] {
-            // A media clock or video stream has no audio port.
-            let audio = streams.iter().enumerate().filter(|(_, stream)| {
-                let format = stream.current_format;
-                !format.is_clock() && !format.is_video() && stream.channels > 0
-            });
-            for (index, (stream, model)) in audio.enumerate() {
+            // A media clock or video stream has no audio port; each unit's ports follow each other.
+            let mut audio: Vec<(usize, &StreamModel)> = streams
+                .iter()
+                .enumerate()
+                .filter(|(_, stream)| is_audio(stream))
+                .collect();
+            audio.sort_by_key(|(stream, model)| (model.unit, *stream));
+            for (index, (stream, model)) in audio.into_iter().enumerate() {
                 ports.push(Port {
                     input,
                     index: index as u16,
                     stream: stream as u16,
+                    unit: model.unit,
                     base_cluster: cluster,
                     channels: model.channels,
                     map: (!input).then_some(map),
@@ -281,6 +292,18 @@ impl EndpointModel {
             }
         }
         ports
+    }
+
+    /// How many AUDIO_UNITs it has: one for each unit index its audio streams name, at least one.
+    pub fn audio_units(&self) -> u16 {
+        self.inputs
+            .iter()
+            .chain(&self.outputs)
+            .filter(|stream| is_audio(stream))
+            .map(|stream| stream.unit.saturating_add(1))
+            .max()
+            .unwrap_or(1)
+            .max(1)
     }
 
     /// How many clock sources the clock domain has.
@@ -298,7 +321,7 @@ impl EndpointModel {
     /// The descriptor types the configuration counts, with how many of
     /// each.
     pub fn descriptor_counts(&self) -> Vec<(DescriptorType, u16)> {
-        let mut counts = Vec::from([(DescriptorType::AUDIO_UNIT, 1)]);
+        let mut counts = Vec::from([(DescriptorType::AUDIO_UNIT, self.audio_units())]);
         if !self.inputs.is_empty() {
             counts.push((DescriptorType::STREAM_INPUT, self.inputs.len() as u16));
         }
@@ -393,18 +416,18 @@ impl EndpointModel {
         index: u16,
         entity: &EntityState,
     ) -> Option<Vec<u8>> {
-        self.descriptor_with_extra(descriptor_type, index, entity, &[], false, &BTreeMap::new())
+        self.descriptor_with_extra(descriptor_type, index, entity, &[], 0, &BTreeMap::new())
     }
 
     /// As [`descriptor`](Self::descriptor), for an entity that has the
-    /// `extra` memory objects too, after its logos.
+    /// `extra` memory objects too, after its logos, and `video_units` VIDEO_UNITs.
     pub(crate) fn descriptor_with_extra(
         &self,
         descriptor_type: DescriptorType,
         index: u16,
         entity: &EntityState,
         extra: &[ExtraMemory],
-        video_unit: bool,
+        video_units: u16,
         audio_latency: &BTreeMap<(bool, u16), u32>,
     ) -> Option<Vec<u8>> {
         let ports = self.ports();
@@ -432,8 +455,8 @@ impl EndpointModel {
                 .done(),
             DescriptorType::CONFIGURATION if index == 0 => {
                 let mut counts = self.descriptor_counts();
-                if video_unit {
-                    counts.insert(1, (DescriptorType::VIDEO_UNIT, 1));
+                if video_units > 0 {
+                    counts.insert(1, (DescriptorType::VIDEO_UNIT, video_units));
                 }
                 if !extra.is_empty() {
                     let more = extra.len() as u16;
@@ -455,17 +478,28 @@ impl EndpointModel {
                 }
                 writer.done()
             }
-            DescriptorType::AUDIO_UNIT if index == 0 => {
-                let inputs = ports.iter().filter(|port| port.input).count() as u16;
-                let outputs = ports.iter().filter(|port| !port.input).count() as u16;
+            DescriptorType::AUDIO_UNIT if index < self.audio_units() => {
+                // Its ports of each way, and the first's index: after the units' before it.
+                let way = |input: bool| {
+                    let before = ports
+                        .iter()
+                        .filter(|port| port.input == input && port.unit < index)
+                        .count() as u16;
+                    let these = ports
+                        .iter()
+                        .filter(|port| port.input == input && port.unit == index)
+                        .count() as u16;
+                    (these, before)
+                };
+                let ((inputs, first_input), (outputs, first_output)) = (way(true), way(false));
                 writer
-                    .name("Audio")
+                    .name(&unit_name("Audio", index))
                     .u16(NO_STRING)
                     .u16(0) // clock_domain_index
                     .u16(inputs)
-                    .u16(0)
+                    .u16(first_input)
                     .u16(outputs)
-                    .u16(0)
+                    .u16(first_output)
                     .pad_to(136)
                     .u32(self.current_sampling_rate)
                     .u16(144)
@@ -500,7 +534,7 @@ impl EndpointModel {
                     .u16(stream.formats.len() as u16)
                     .pad_to(126) // backup talkers, none
                     .u16(0) // avb_interface_index
-                    .u32(0) // buffer_length
+                    .u32(if input { MIN_BUFFER_LENGTH } else { 0 }) // buffer_length
                     .u16(138 + 8 * stream.formats.len() as u16)
                     .u16(0) // number_of_redundant_streams
                     .u16(0); // timing
@@ -620,7 +654,7 @@ impl EndpointModel {
                     .name(&name)
                     .u16(NO_STRING)
                     .u16(signal)
-                    .u16(0) // signal_index
+                    .u16(if port.input { 0 } else { port.unit }) // signal_index
                     .u16(0) // signal_output
                     .u32(latency) // path_latency
                     .u32(latency) // block_latency
@@ -704,6 +738,22 @@ pub struct EntityState {
     pub listener_capabilities: u16,
     pub available_index: u32,
     pub identifying: bool,
+}
+
+/// Whether a stream carries audio, with a stream port of its own: not a media clock or video.
+fn is_audio(stream: &StreamModel) -> bool {
+    let format = stream.current_format;
+    !format.is_clock() && !format.is_video() && stream.channels > 0
+}
+
+/// A unit's name: `kind` for the first, then numbered from 2.
+pub(crate) fn unit_name(kind: &str, index: u16) -> String {
+    let mut name = String::from(kind);
+    if index > 0 {
+        name.push(' ');
+        push_number(&mut name, index + 1);
+    }
+    name
 }
 
 /// Appends the decimal digits of `number`.

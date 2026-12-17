@@ -12,6 +12,7 @@ pub mod model;
 mod video;
 
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -26,8 +27,7 @@ use crate::aecp::{
     AaMode, AaStatus, AaTlv, AddressAccessPdu, AecpHeader, AecpMessageType, AemCommandType, AemPdu,
     AemStatus, VendorUniquePdu,
 };
-use crate::aem::NAME_LENGTH;
-use crate::aem::{AudioMapping, AvbInfoFlags, StreamInfoFlags};
+use crate::aem::{AudioMapping, AvbInfoFlags, MAX_AEM_PAYLOAD, NAME_LENGTH, StreamInfoFlags};
 use crate::avtp::{read_u16, read_u32, read_u64};
 use crate::descriptor::{DescriptorType, MemoryObjectOperation, MemoryObjectType};
 use crate::id::{ClockIdentity, EntityId, StreamId};
@@ -39,11 +39,11 @@ use crate::stream_format::StreamFormat;
 use crate::time::Instant;
 
 pub use call::{CallEvent, CallSettings};
+use model::{BUFFER_LENGTH_AT, EntityState, ExtraMemory, name_field};
 pub use model::{
     CRASH_DUMP_ADDRESS, ClockQuality, EndpointModel, FIRMWARE_ADDRESS, LOGO_ADDRESS,
-    MEMORY_SEGMENT, StreamModel, VENDOR_LOGO_ADDRESS,
+    MEMORY_SEGMENT, MIN_BUFFER_LENGTH, StreamModel, VENDOR_LOGO_ADDRESS,
 };
-use model::{EntityState, ExtraMemory, name_field};
 pub use video::{VideoChange, VideoCluster, VideoClusterFormat};
 
 /// How long the advertisement stays valid, in units of 2 s.
@@ -74,6 +74,44 @@ const MAX_TRANSIT_TIME_CLASS_B: u32 = 12_000_000;
 const MAX_TRANSIT_TIME_VIDEO: u32 = 50_000_000;
 /// The registered controllers an entity keeps (Milan 1.3, 5.4.2.20).
 const MOST_REGISTERED: usize = 16;
+/// How long a registered controller may send nothing before the entity asks it CONTROLLER_AVAILABLE (AVB Core §5.3).
+const CONTROLLER_QUIET: Duration = Duration::from_secs(30);
+/// How long the entity waits for an answer to its own AEM command, asking twice (IEEE 1722.1-2021, 9.2.1.2.5).
+const AEM_TIMEOUT: Duration = Duration::from_millis(250);
+/// The descriptors whose object_name, after their type and index, a controller may set (7.4.17): those it has with a name but the ENTITY, whose names are its own.
+const NAMED: [DescriptorType; 12] = [
+    DescriptorType::CONFIGURATION,
+    DescriptorType::AUDIO_UNIT,
+    DescriptorType::VIDEO_UNIT,
+    DescriptorType::STREAM_INPUT,
+    DescriptorType::STREAM_OUTPUT,
+    DescriptorType::AVB_INTERFACE,
+    DescriptorType::CLOCK_SOURCE,
+    DescriptorType::MEMORY_OBJECT,
+    DescriptorType::AUDIO_CLUSTER,
+    DescriptorType::VIDEO_CLUSTER,
+    DescriptorType::CONTROL,
+    DescriptorType::CLOCK_DOMAIN,
+];
+/// The GET commands GET_DYNAMIC_INFO answers in one (7.4.76).
+const DYNAMIC: [AemCommandType; 14] = [
+    AemCommandType::GET_CONFIGURATION,
+    AemCommandType::GET_STREAM_FORMAT,
+    AemCommandType::GET_STREAM_INFO,
+    AemCommandType::GET_NAME,
+    AemCommandType::GET_SAMPLING_RATE,
+    AemCommandType::GET_CLOCK_SOURCE,
+    AemCommandType::GET_CONTROL,
+    AemCommandType::GET_AVB_INFO,
+    AemCommandType::GET_AS_PATH,
+    AemCommandType::GET_COUNTERS,
+    AemCommandType::GET_AUDIO_MAP,
+    AemCommandType::GET_VIDEO_FORMAT,
+    AemCommandType::GET_VIDEO_MAP,
+    AemCommandType::GET_MAX_TRANSIT_TIME,
+];
+/// Before each dynamic_info: its data length, then its status and command type (Figure 7-94).
+const DYNAMIC_INFO_HEADER: usize = 8;
 /// The Milan specification this entity implements.
 const MILAN_VERSION: [u8; 4] = [1, 3, 0, 0];
 
@@ -168,6 +206,11 @@ pub enum EntityEvent {
     },
     /// A name changed, to be kept.
     NameChanged,
+    /// A controller held a bound input's stream, which then presents nothing (STOP_STREAMING), or let it present again (START_STREAMING).
+    InputStreaming {
+        index: u16,
+        streaming: bool,
+    },
     /// A controller changed which of an input's stream channels its
     /// clusters take (ADD_AUDIO_MAPPINGS, REMOVE_AUDIO_MAPPINGS).
     MappingsChanged {
@@ -243,6 +286,20 @@ struct Known {
 struct Registered {
     controller: EntityId,
     mac: MacAddress,
+    /// The sequence ID of its last notification, its own (AVB Core §5.3).
+    sequence: u16,
+    /// When it last sent the entity a command, or answered one.
+    heard: Instant,
+    /// The CONTROLLER_AVAILABLE it has yet to answer.
+    asked: Option<Asked>,
+}
+
+/// A CONTROLLER_AVAILABLE sent: its sequence ID, when the wait for its answer ends, and whether it was sent again.
+#[derive(Debug, Clone, Copy)]
+struct Asked {
+    sequence: u16,
+    until: Instant,
+    again: bool,
 }
 
 /// A small xorshift generator for the random delays ADP calls for.
@@ -268,7 +325,8 @@ pub struct Entity {
     identifying: bool,
     lock: Option<(EntityId, Instant)>,
     registered: Vec<Registered>,
-    unsolicited_sequence: u16,
+    /// The sequence ID of its last AEM command, as CONTROLLER_AVAILABLE.
+    aem_sequence: u16,
     acmp_sequence: u16,
     /// What GET_LITE_STATUS answers, for an entity that supports AVB Lite.
     lite: Option<LiteStatus>,
@@ -309,6 +367,10 @@ pub struct Entity {
     video_changes: VecDeque<VideoChange>,
     /// Each audio stream's path latency, in nanoseconds, by whether it is an input and its index.
     audio_latency: BTreeMap<(bool, u16), u32>,
+    /// The names controllers gave descriptors other than the ENTITY and its streams, by descriptor.
+    names: BTreeMap<(DescriptorType, u16), String>,
+    /// Each stream input's buffer_length, in nanoseconds, where the program said it.
+    buffer_lengths: BTreeMap<u16, u32>,
 }
 
 impl Entity {
@@ -357,7 +419,7 @@ impl Entity {
             identifying: false,
             lock: None,
             registered: Vec::new(),
-            unsolicited_sequence: 0,
+            aem_sequence: 0,
             acmp_sequence: 0,
             lite: None,
             outputs,
@@ -377,12 +439,52 @@ impl Entity {
             video: video::Video::default(),
             video_changes: VecDeque::new(),
             audio_latency: BTreeMap::new(),
+            names: BTreeMap::new(),
+            buffer_lengths: BTreeMap::new(),
         }
     }
 
-    /// Describes stream input or output `stream` as video in `clusters`, one per codec, or as no video where empty.
+    /// Describes stream input or output `stream` as video in `clusters`, one per codec, or as no video where empty, on the VIDEO_UNIT its model names; registered controllers hear a cluster's rate or H.264 size change.
     pub fn set_video_clusters(&mut self, input: bool, stream: u16, clusters: Vec<VideoCluster>) {
-        self.video.set(input, stream, clusters);
+        let before = self.video_clusters(input, stream).to_vec();
+        let unit = self
+            .stream_model(input, stream)
+            .map_or(0, |model| model.unit);
+        self.video.set(input, stream, unit, clusters);
+        let Some(base) = self.video.first_cluster(input, stream) else {
+            return;
+        };
+        let format = self.video_format_of(input, stream);
+        let now = self.video_clusters(input, stream).to_vec();
+        for (offset, (was, cluster)) in before.iter().zip(&now).enumerate() {
+            if was.format != cluster.format {
+                continue;
+            }
+            let index = base + offset as u16;
+            let mut payload = Vec::from(DescriptorType::VIDEO_CLUSTER.0.to_be_bytes());
+            payload.extend_from_slice(&index.to_be_bytes());
+            if was.current_rate != cluster.current_rate {
+                let mut rate = payload.clone();
+                rate.extend_from_slice(&cluster.current_rate.to_be_bytes());
+                self.notify(AemCommandType::SET_SAMPLING_RATE, &rate, None);
+            }
+            if cluster.format == VideoClusterFormat::H264
+                && was.current_size != cluster.current_size
+            {
+                payload.extend_from_slice(&video::format_fields(cluster, format));
+                self.notify(AemCommandType::SET_VIDEO_FORMAT, &payload, None);
+            }
+        }
+    }
+
+    /// Stream input or output `stream`'s model.
+    fn stream_model(&self, input: bool, stream: u16) -> Option<&StreamModel> {
+        let streams = if input {
+            &self.model.inputs
+        } else {
+            &self.model.outputs
+        };
+        streams.get(usize::from(stream))
     }
 
     /// The clusters of stream input or output `stream`, as controllers last set them.
@@ -421,13 +523,7 @@ impl Entity {
 
     /// A video stream's current format.
     fn video_format_of(&self, input: bool, stream: u16) -> StreamFormat {
-        let streams = if input {
-            &self.model.inputs
-        } else {
-            &self.model.outputs
-        };
-        streams
-            .get(usize::from(stream))
+        self.stream_model(input, stream)
             .map_or(StreamFormat(0), |stream| stream.current_format)
     }
 
@@ -438,10 +534,11 @@ impl Entity {
         }
         let places = self.video_places();
         match descriptor_type {
-            DescriptorType::VIDEO_UNIT if index == 0 => {
+            DescriptorType::VIDEO_UNIT if index < self.video.units() => {
                 let ports = self.model.ports();
                 let inputs = ports.iter().filter(|port| port.input).count() as u16;
                 Some(video::unit(
+                    index,
                     &places,
                     &self.video.ports,
                     (inputs, ports.len() as u16 - inputs),
@@ -459,6 +556,7 @@ impl Entity {
                 Some(video::cluster(
                     index,
                     port.input,
+                    port.unit,
                     &port.clusters[offset],
                     format,
                 ))
@@ -1076,15 +1174,14 @@ impl Entity {
         });
         self.lite = Some(status);
         if tell {
-            let registered = self.registered.clone();
-            for registered in registered {
-                self.unsolicited_sequence = self.unsolicited_sequence.wrapping_add(1);
+            for at in 0..self.registered.len() {
+                let registered = self.registered[at];
                 let header = AecpHeader {
                     message_type: AecpMessageType::VENDOR_UNIQUE_RESPONSE,
                     status: 0,
                     target_entity_id: self.model.entity_id,
                     controller_entity_id: registered.controller,
-                    sequence_id: self.unsolicited_sequence,
+                    sequence_id: self.next_sequence(at),
                 };
                 let mut data = (0x8000 | LiteCommandType::GET_LITE_STATUS.0)
                     .to_be_bytes()
@@ -1198,10 +1295,135 @@ impl Entity {
     pub fn take_over(&mut self, now: Instant, earlier: &Entity) {
         self.available_index = earlier.available_index;
         self.registered.clone_from(&earlier.registered);
+        self.aem_sequence = earlier.aem_sequence;
+        for (key, name) in &earlier.names {
+            self.names.entry(*key).or_insert_with(|| name.clone());
+        }
         self.lock = earlier.lock;
         self.known.clone_from(&earlier.known);
         self.milan_talkers.clone_from(&earlier.milan_talkers);
         self.advertise_at = Some(now);
+    }
+
+    /// Tells the registered controllers what of its dynamic state differs from `earlier`'s, which it took over from, once it carries on its streams: names, formats, rates, clock source, transit times, streams and mappings, those both have (AVB Core §5.3).
+    pub fn notify_changes(&mut self, earlier: &Entity) {
+        let before = earlier.dynamic_state();
+        let changed: Vec<(AemCommandType, Vec<u8>)> = self
+            .dynamic_state()
+            .into_iter()
+            .filter(|(key, item)| before.get(key).is_some_and(|was| was != item))
+            .map(|(_, item)| item)
+            .collect();
+        for (command_type, payload) in changed {
+            self.notify(command_type, &payload, None);
+        }
+        for port in self.model.ports().into_iter().filter(|port| port.input) {
+            let (Some(now), Some(was)) = (
+                self.input_mappings(port.stream),
+                earlier.input_mappings(port.stream),
+            ) else {
+                continue;
+            };
+            let removed: Vec<AudioMapping> =
+                was.iter().filter(|m| !now.contains(m)).copied().collect();
+            let added: Vec<AudioMapping> =
+                now.iter().filter(|m| !was.contains(m)).copied().collect();
+            for (command_type, mappings) in [
+                (AemCommandType::REMOVE_AUDIO_MAPPINGS, removed),
+                (AemCommandType::ADD_AUDIO_MAPPINGS, added),
+            ] {
+                if !mappings.is_empty() {
+                    self.notify(command_type, &mappings_payload(port.index, &mappings), None);
+                }
+            }
+        }
+    }
+
+    /// Its dynamic state, as the notifications that tell it, by command, descriptor and name index.
+    fn dynamic_state(&self) -> BTreeMap<StateKey, (AemCommandType, Vec<u8>)> {
+        let mut state = BTreeMap::new();
+        let mut put = |command_type: AemCommandType, payload: Vec<u8>, name_index: u16| {
+            let key = (
+                command_type.0,
+                read_u16(&payload, 0),
+                read_u16(&payload, 2),
+                name_index,
+            );
+            state.insert(key, (command_type, payload));
+        };
+        let descriptor = |descriptor_type: DescriptorType, index: u16| {
+            let mut payload = Vec::from(descriptor_type.0.to_be_bytes());
+            payload.extend_from_slice(&index.to_be_bytes());
+            payload
+        };
+        let mut named = Vec::from([
+            (DescriptorType::ENTITY, 0, 0),
+            (DescriptorType::ENTITY, 0, 1),
+        ]);
+        for (descriptor_type, count) in [
+            (DescriptorType::STREAM_INPUT, self.model.inputs.len()),
+            (DescriptorType::STREAM_OUTPUT, self.model.outputs.len()),
+        ] {
+            named.extend((0..count as u16).map(|index| (descriptor_type, index, 0)));
+        }
+        named.extend(
+            self.names
+                .keys()
+                .map(|&(descriptor_type, index)| (descriptor_type, index, 0)),
+        );
+        for (descriptor_type, index, name_index) in named {
+            if let Ok(name) = self.name_of(descriptor_type, index, name_index) {
+                let mut payload = descriptor(descriptor_type, index);
+                payload.extend_from_slice(&name_index.to_be_bytes());
+                payload.extend_from_slice(&[0, 0]);
+                payload.extend_from_slice(&name_field(&name));
+                put(AemCommandType::SET_NAME, payload, name_index);
+            }
+        }
+        for (descriptor_type, streams) in [
+            (DescriptorType::STREAM_INPUT, &self.model.inputs),
+            (DescriptorType::STREAM_OUTPUT, &self.model.outputs),
+        ] {
+            for (index, stream) in streams.iter().enumerate() {
+                let index = index as u16;
+                let mut payload = descriptor(descriptor_type, index);
+                payload.extend_from_slice(&stream.current_format.0.to_be_bytes());
+                put(AemCommandType::SET_STREAM_FORMAT, payload, 0);
+                if let Some(info) = self.stream_info(descriptor_type, index) {
+                    put(AemCommandType::GET_STREAM_INFO, info, 0);
+                }
+            }
+        }
+        for unit in 0..self.model.audio_units() {
+            let mut payload = descriptor(DescriptorType::AUDIO_UNIT, unit);
+            payload.extend_from_slice(&self.model.current_sampling_rate.to_be_bytes());
+            put(AemCommandType::SET_SAMPLING_RATE, payload, 0);
+        }
+        let mut payload = descriptor(DescriptorType::CLOCK_DOMAIN, 0);
+        payload.extend_from_slice(&self.model.clock_source.to_be_bytes());
+        payload.extend_from_slice(&[0, 0]);
+        put(AemCommandType::SET_CLOCK_SOURCE, payload, 0);
+        for (index, output) in self.outputs.iter().enumerate() {
+            let mut payload = descriptor(DescriptorType::STREAM_OUTPUT, index as u16);
+            payload.extend_from_slice(&u64::from(output.max_transit_time).to_be_bytes());
+            put(AemCommandType::SET_MAX_TRANSIT_TIME, payload, 0);
+        }
+        let mut index = 0u16;
+        for port in &self.video.ports {
+            let format = self.video_format_of(port.input, port.stream);
+            for cluster in &port.clusters {
+                let mut payload = descriptor(DescriptorType::VIDEO_CLUSTER, index);
+                payload.extend_from_slice(&cluster.current_rate.to_be_bytes());
+                put(AemCommandType::SET_SAMPLING_RATE, payload, 0);
+                if cluster.format == VideoClusterFormat::H264 {
+                    let mut payload = descriptor(DescriptorType::VIDEO_CLUSTER, index);
+                    payload.extend_from_slice(&video::format_fields(cluster, format));
+                    put(AemCommandType::SET_VIDEO_FORMAT, payload, 0);
+                }
+                index += 1;
+            }
+        }
+        state
     }
 
     /// Lets go of the talkers of its bound inputs but those at the indexes
@@ -1316,12 +1538,19 @@ impl Entity {
         }
         let new_grandmaster =
             gptp.grandmaster != self.gptp.grandmaster || gptp.domain != self.gptp.domain;
+        let (info, path) = (self.avb_info(0), self.as_path(0));
         self.gptp = gptp;
         if new_grandmaster && self.advertise_at.is_some() {
             self.advertise_at = Some(now);
         }
-        let payload = self.avb_info(0);
-        self.notify(AemCommandType::GET_AVB_INFO, &payload, None);
+        let info_now = self.avb_info(0);
+        if info_now != info {
+            self.notify(AemCommandType::GET_AVB_INFO, &info_now, None);
+        }
+        let path_now = self.as_path(0);
+        if path_now != path {
+            self.notify(AemCommandType::GET_AS_PATH, &path_now, None);
+        }
     }
 
     /// Takes a stream output's reservation, from MSRP.
@@ -1393,7 +1622,6 @@ impl Entity {
     fn capabilities(&self) -> EntityCapabilities {
         let mut capabilities = EntityCapabilities::AEM_SUPPORTED
             | EntityCapabilities::VENDOR_UNIQUE_SUPPORTED
-            | EntityCapabilities::CLASS_A_SUPPORTED
             | EntityCapabilities::GPTP_SUPPORTED
             | EntityCapabilities::AEM_IDENTIFY_CONTROL_INDEX_VALID
             | EntityCapabilities::AEM_INTERFACE_INDEX_VALID;
@@ -1409,17 +1637,22 @@ impl Entity {
         {
             capabilities |= EntityCapabilities::ADDRESS_ACCESS_SUPPORTED;
         }
+        // The SR classes its streams' formats go in (AVB Core §5.1).
         let model = &self.model;
-        if model
-            .outputs
-            .iter()
-            .chain(&model.inputs)
-            .any(|stream| stream.formats.iter().any(|format| format.is_class_b()))
-        {
-            capabilities | EntityCapabilities::CLASS_B_SUPPORTED
-        } else {
-            capabilities
+        let formats = || {
+            model
+                .outputs
+                .iter()
+                .chain(&model.inputs)
+                .flat_map(|stream| &stream.formats)
+        };
+        if formats().any(|format| !format.is_class_b()) {
+            capabilities |= EntityCapabilities::CLASS_A_SUPPORTED;
         }
+        if formats().any(|format| format.is_class_b()) {
+            capabilities |= EntityCapabilities::CLASS_B_SUPPORTED;
+        }
+        capabilities
     }
 
     /// A talker, if it has outputs, of the kinds they send: audio, video
@@ -1512,16 +1745,25 @@ impl Entity {
             {
                 self.handle_command(now, source, &aem);
             }
+            Pdu::Aem(aem)
+                if aem.header.controller_entity_id == self.model.entity_id
+                    && aem.header.message_type == AecpMessageType::AEM_RESPONSE
+                    && aem.command_type == AemCommandType::CONTROLLER_AVAILABLE =>
+            {
+                self.controller_answered(now, &aem.header);
+            }
             Pdu::VendorUnique(vendor)
                 if vendor.header.target_entity_id == self.model.entity_id
                     && vendor.header.message_type == AecpMessageType::VENDOR_UNIQUE_COMMAND =>
             {
+                self.heard_from(now, vendor.header.controller_entity_id);
                 self.handle_vendor_unique(now, source, &vendor);
             }
             Pdu::Aecp(header, _)
                 if header.target_entity_id == self.model.entity_id
                     && header.message_type == AecpMessageType::ADDRESS_ACCESS_COMMAND =>
             {
+                self.heard_from(now, header.controller_entity_id);
                 if let Ok(command) = AddressAccessPdu::decode(bytes) {
                     self.handle_address_access(now, source, &command);
                 }
@@ -1956,6 +2198,88 @@ impl Entity {
             self.talker_left(now, entity_id);
         }
         self.probe(now);
+        self.check_controllers(now);
+    }
+
+    /// Asks a registered controller that has sent nothing for [`CONTROLLER_QUIET`] whether it is there, twice, and drops one that does not answer (AVB Core §5.3).
+    fn check_controllers(&mut self, now: Instant) {
+        let mut gone = Vec::new();
+        for at in 0..self.registered.len() {
+            let registered = self.registered[at];
+            match registered.asked {
+                None if registered.heard + CONTROLLER_QUIET <= now => {
+                    self.aem_sequence = self.aem_sequence.wrapping_add(1);
+                    self.ask_available(now, at, self.aem_sequence, false);
+                }
+                Some(asked) if asked.until <= now && !asked.again => {
+                    self.ask_available(now, at, asked.sequence, true);
+                }
+                Some(asked) if asked.until <= now => gone.push(registered.controller),
+                _ => {}
+            }
+        }
+        self.registered
+            .retain(|registered| !gone.contains(&registered.controller));
+    }
+
+    /// Sends registered controller `at` CONTROLLER_AVAILABLE as `sequence`.
+    fn ask_available(&mut self, now: Instant, at: usize, sequence: u16, again: bool) {
+        let registered = &mut self.registered[at];
+        registered.asked = Some(Asked {
+            sequence,
+            until: now + AEM_TIMEOUT,
+            again,
+        });
+        let (controller, mac) = (registered.controller, registered.mac);
+        let pdu = AemPdu {
+            header: AecpHeader {
+                message_type: AecpMessageType::AEM_COMMAND,
+                status: 0,
+                target_entity_id: controller,
+                controller_entity_id: self.model.entity_id,
+                sequence_id: sequence,
+            },
+            unsolicited: false,
+            controller_request: false,
+            command_type: AemCommandType::CONTROLLER_AVAILABLE,
+            payload: &[],
+        };
+        let mut out = [0; 64];
+        if let Ok(length) = pdu.encode(&mut out) {
+            self.outgoing.push_back((mac, out[..length].to_vec()));
+        }
+    }
+
+    /// A registered controller answered the CONTROLLER_AVAILABLE it was asked.
+    fn controller_answered(&mut self, now: Instant, header: &AecpHeader) {
+        if let Some(registered) = self.registered.iter_mut().find(|registered| {
+            registered.controller == header.target_entity_id
+                && registered
+                    .asked
+                    .is_some_and(|asked| asked.sequence == header.sequence_id)
+        }) {
+            registered.heard = now;
+            registered.asked = None;
+        }
+    }
+
+    /// A command came from `controller`: if registered, it is there.
+    fn heard_from(&mut self, now: Instant, controller: EntityId) {
+        if let Some(registered) = self
+            .registered
+            .iter_mut()
+            .find(|registered| registered.controller == controller)
+        {
+            registered.heard = now;
+            registered.asked = None;
+        }
+    }
+
+    /// The next sequence ID of registered controller `at`'s notifications.
+    fn next_sequence(&mut self, at: usize) -> u16 {
+        let registered = &mut self.registered[at];
+        registered.sequence = registered.sequence.wrapping_add(1);
+        registered.sequence
     }
 
     /// When `handle_timeout` should next be called.
@@ -1967,9 +2291,15 @@ impl Entity {
         });
         let known = self.known.values().map(|known| known.expires);
         let lock = self.lock.map(|(_, until)| until);
+        let controllers = self.registered.iter().map(|registered| {
+            registered
+                .asked
+                .map_or(registered.heard + CONTROLLER_QUIET, |asked| asked.until)
+        });
         probes
             .chain(known)
             .chain(lock)
+            .chain(controllers)
             .chain(self.advertise_at)
             .min()
     }
@@ -2016,18 +2346,17 @@ impl Entity {
     /// Tells every registered controller but `except` what changed, as
     /// the response to `command_type` with `payload`.
     fn notify(&mut self, command_type: AemCommandType, payload: &[u8], except: Option<EntityId>) {
-        let registered = self.registered.clone();
-        for registered in registered {
+        for at in 0..self.registered.len() {
+            let registered = self.registered[at];
             if Some(registered.controller) == except {
                 continue;
             }
-            self.unsolicited_sequence = self.unsolicited_sequence.wrapping_add(1);
             let header = AecpHeader {
                 message_type: AecpMessageType::AEM_RESPONSE,
                 status: 0,
                 target_entity_id: self.model.entity_id,
                 controller_entity_id: registered.controller,
-                sequence_id: self.unsolicited_sequence,
+                sequence_id: self.next_sequence(at),
             };
             self.respond(
                 registered.mac,
@@ -2054,9 +2383,13 @@ impl Entity {
 
     fn handle_command(&mut self, now: Instant, source: MacAddress, command: &AemPdu<'_>) {
         let controller = command.header.controller_entity_id;
+        self.heard_from(now, controller);
         let changes = matches!(
             command.command_type,
-            AemCommandType::SET_STREAM_FORMAT
+            AemCommandType::SET_CONFIGURATION
+                | AemCommandType::START_STREAMING
+                | AemCommandType::STOP_STREAMING
+                | AemCommandType::SET_STREAM_FORMAT
                 | AemCommandType::SET_NAME
                 | AemCommandType::SET_SAMPLING_RATE
                 | AemCommandType::SET_VIDEO_FORMAT
@@ -2123,17 +2456,7 @@ impl Entity {
                 }
                 let descriptor_type = DescriptorType(read_u16(payload, 4));
                 let index = read_u16(payload, 6);
-                let video = self.video_descriptor(descriptor_type, index);
-                match video.or_else(|| {
-                    self.model.descriptor_with_extra(
-                        descriptor_type,
-                        index,
-                        &self.entity_state(),
-                        &self.extra_memory(),
-                        !self.video.is_empty(),
-                        &self.audio_latency,
-                    )
-                }) {
+                match self.descriptor_octets(descriptor_type, index) {
                     Some(descriptor) => {
                         let mut answer = Vec::from(&payload[..4]);
                         answer.extend_from_slice(&descriptor);
@@ -2152,6 +2475,7 @@ impl Entity {
                 }
                 let unlock = read_u32(payload, 0) & u32::from(LOCK_UNLOCK) != 0;
                 let mut answer = echo();
+                let before = self.locked_by();
                 let status = match (unlock, self.lock) {
                     (_, Some((holder, _))) if holder != controller => {
                         answer[4..12].copy_from_slice(&holder.to_bytes());
@@ -2168,7 +2492,9 @@ impl Entity {
                         AemStatus::SUCCESS
                     }
                 };
-                (status, answer, false)
+                // The others hear it lock and unlock (Milan 1.3, 5.4.2.2).
+                let changed = self.locked_by() != before;
+                (status, answer, changed)
             }
             AemCommandType::REGISTER_UNSOLICITED_NOTIFICATION => {
                 if !self
@@ -2182,6 +2508,9 @@ impl Entity {
                     self.registered.push(Registered {
                         controller,
                         mac: source,
+                        sequence: 0,
+                        heard: now,
+                        asked: None,
                     });
                 }
                 (AemStatus::SUCCESS, echo(), false)
@@ -2222,10 +2551,12 @@ impl Entity {
                 let set = command.command_type == AemCommandType::SET_SAMPLING_RATE;
                 if short(4)
                     || DescriptorType(read_u16(payload, 0)) != DescriptorType::AUDIO_UNIT
-                    || read_u16(payload, 2) != 0
+                    || read_u16(payload, 2) >= self.model.audio_units()
                 {
                     return (AemStatus::NO_SUCH_DESCRIPTOR, echo(), false);
                 }
+                let unit = read_u16(payload, 2);
+                let mut changed = false;
                 if set && short(8) {
                     return (AemStatus::BAD_ARGUMENTS, echo(), false);
                 }
@@ -2249,10 +2580,13 @@ impl Entity {
                         self.events
                             .push_back(EntityEvent::SamplingRateChanged(rate));
                         self.follow_rate(rate, None);
+                        // Its units share one rate: the others' moved too.
+                        self.notify_rate(rate, Some(unit));
+                        changed = true;
                     }
                 }
                 answer[4..8].copy_from_slice(&self.model.current_sampling_rate.to_be_bytes());
-                (AemStatus::SUCCESS, answer, true)
+                (AemStatus::SUCCESS, answer, changed)
             }
             AemCommandType::GET_CLOCK_SOURCE | AemCommandType::SET_CLOCK_SOURCE => {
                 // GET's command is the descriptor alone, SET's adds the source (7.4.23).
@@ -2268,6 +2602,7 @@ impl Entity {
                 }
                 let mut answer = echo();
                 answer.resize(8, 0);
+                let mut changed = false;
                 if set {
                     let source = read_u16(payload, 4);
                     if source >= self.model.clock_sources() {
@@ -2277,10 +2612,11 @@ impl Entity {
                         self.model.clock_source = source;
                         self.events
                             .push_back(EntityEvent::ClockSourceChanged(source));
+                        changed = true;
                     }
                 }
                 answer[4..6].copy_from_slice(&self.model.clock_source.to_be_bytes());
-                (AemStatus::SUCCESS, answer, true)
+                (AemStatus::SUCCESS, answer, changed)
             }
             AemCommandType::GET_CONTROL | AemCommandType::SET_CONTROL => {
                 if short(4)
@@ -2289,6 +2625,7 @@ impl Entity {
                 {
                     return (AemStatus::NO_SUCH_DESCRIPTOR, echo(), false);
                 }
+                let mut changed = false;
                 if command.command_type == AemCommandType::SET_CONTROL {
                     let Some(&value) = payload.get(4) else {
                         return (AemStatus::BAD_ARGUMENTS, echo(), false);
@@ -2297,11 +2634,12 @@ impl Entity {
                     if identifying != self.identifying {
                         self.identifying = identifying;
                         self.events.push_back(EntityEvent::Identify(identifying));
+                        changed = true;
                     }
                 }
                 let mut answer = Vec::from(&payload[..4]);
                 answer.push(if self.identifying { 255 } else { 0 });
-                (AemStatus::SUCCESS, answer, true)
+                (AemStatus::SUCCESS, answer, changed)
             }
             AemCommandType::GET_AVB_INFO => {
                 if short(4)
@@ -2316,12 +2654,7 @@ impl Entity {
                 if short(2) || read_u16(payload, 0) != 0 {
                     return (AemStatus::NO_SUCH_DESCRIPTOR, echo(), false);
                 }
-                let mut answer = Vec::from([0, 0]);
-                answer.extend_from_slice(&(self.gptp.path.len() as u16).to_be_bytes());
-                for identity in &self.gptp.path {
-                    answer.extend_from_slice(&identity.0.to_be_bytes());
-                }
-                (AemStatus::SUCCESS, answer, false)
+                (AemStatus::SUCCESS, self.as_path(0), false)
             }
             AemCommandType::GET_COUNTERS => {
                 if short(4) {
@@ -2351,6 +2684,7 @@ impl Entity {
                     return (AemStatus::NO_SUCH_DESCRIPTOR, echo(), false);
                 };
                 let mut answer = Vec::from(&payload[..4]);
+                let mut changed = false;
                 if command.command_type == AemCommandType::SET_MAX_TRANSIT_TIME {
                     if short(12) {
                         return (AemStatus::BAD_ARGUMENTS, echo(), false);
@@ -2371,11 +2705,12 @@ impl Entity {
                             index,
                             nanoseconds: wanted,
                         });
+                        changed = true;
                     }
                 }
                 let output = &self.outputs[usize::from(index)];
                 answer.extend_from_slice(&u64::from(output.max_transit_time).to_be_bytes());
-                (AemStatus::SUCCESS, answer, true)
+                (AemStatus::SUCCESS, answer, changed)
             }
             AemCommandType::GET_MEMORY_OBJECT_LENGTH => {
                 if short(4) {
@@ -2406,7 +2741,176 @@ impl Entity {
             }
             // Milan 1.3, 5.4.2.1: LOCK_ENTITY does what acquiring would.
             AemCommandType::ACQUIRE_ENTITY => (AemStatus::NOT_SUPPORTED, echo(), false),
+            // Its one configuration, 0, which no running stream may be taken from (AVB Core §5.4).
+            AemCommandType::GET_CONFIGURATION => (AemStatus::SUCCESS, Vec::from([0; 4]), false),
+            AemCommandType::SET_CONFIGURATION => {
+                if short(4) {
+                    return (AemStatus::BAD_ARGUMENTS, echo(), false);
+                }
+                let answer = Vec::from([payload[0], payload[1], 0, 0]);
+                let status = if self.streams_run() {
+                    AemStatus::STREAM_IS_RUNNING
+                } else if read_u16(payload, 2) != 0 {
+                    AemStatus::BAD_ARGUMENTS
+                } else {
+                    AemStatus::SUCCESS
+                };
+                (status, answer, false)
+            }
+            AemCommandType::START_STREAMING | AemCommandType::STOP_STREAMING => {
+                self.streaming(controller, command.command_type, payload)
+            }
+            AemCommandType::GET_DYNAMIC_INFO => self.dynamic_info(now, source, command),
             _ => (AemStatus::NOT_IMPLEMENTED, echo(), false),
+        }
+    }
+
+    /// Whether a stream runs: an input bound, or an output streaming.
+    fn streams_run(&self) -> bool {
+        self.inputs.iter().any(|input| input.binding.is_some())
+            || self.outputs.iter().any(Output::streaming)
+    }
+
+    /// START_STREAMING and STOP_STREAMING: a bound input presents its stream, or holds it with STREAMING_WAIT set until started again; an output answers NOT_SUPPORTED, and an unbound input has nothing to start or stop (AVB Core §5.4).
+    fn streaming(
+        &mut self,
+        controller: EntityId,
+        command_type: AemCommandType,
+        payload: &[u8],
+    ) -> (AemStatus, Vec<u8>, bool) {
+        let echo = Vec::from(payload);
+        if payload.len() < 4 {
+            return (AemStatus::BAD_ARGUMENTS, echo, false);
+        }
+        let index = read_u16(payload, 2);
+        let start = command_type == AemCommandType::START_STREAMING;
+        match DescriptorType(read_u16(payload, 0)) {
+            DescriptorType::STREAM_OUTPUT if usize::from(index) < self.outputs.len() => {
+                (AemStatus::NOT_SUPPORTED, echo, false)
+            }
+            DescriptorType::STREAM_INPUT if usize::from(index) < self.inputs.len() => {
+                let Some(binding) = &mut self.inputs[usize::from(index)].binding else {
+                    return (AemStatus::SUCCESS, echo, false);
+                };
+                if binding.flags.contains(AcmpFlags::STREAMING_WAIT) == start {
+                    binding.flags.set(AcmpFlags::STREAMING_WAIT, !start);
+                    self.events.push_back(EntityEvent::InputStreaming {
+                        index,
+                        streaming: start,
+                    });
+                    if let Some(info) = self.stream_info(DescriptorType::STREAM_INPUT, index) {
+                        self.notify(AemCommandType::GET_STREAM_INFO, &info, Some(controller));
+                    }
+                }
+                (AemStatus::SUCCESS, echo, false)
+            }
+            _ => (AemStatus::NO_SUCH_DESCRIPTOR, echo, false),
+        }
+    }
+
+    /// GET_DYNAMIC_INFO: the answers to the GET commands it carries, each as its own GET would answer it, as many as fit (7.4.76).
+    fn dynamic_info(
+        &mut self,
+        now: Instant,
+        source: MacAddress,
+        command: &AemPdu<'_>,
+    ) -> (AemStatus, Vec<u8>, bool) {
+        let echo = Vec::from(command.payload);
+        let mut answer = Vec::new();
+        let mut rest = command.payload;
+        while !rest.is_empty() {
+            let length = rest
+                .get(..2)
+                .map_or(usize::MAX, |_| usize::from(read_u16(rest, 0)));
+            let Some(data) = DYNAMIC_INFO_HEADER
+                .checked_add(length)
+                .and_then(|end| rest.get(DYNAMIC_INFO_HEADER..end))
+            else {
+                return (AemStatus::BAD_ARGUMENTS, echo, false);
+            };
+            let command_type = AemCommandType(read_u16(rest, 6) & 0x7fff);
+            let (status, data) = if DYNAMIC.contains(&command_type) {
+                let get = AemPdu {
+                    command_type,
+                    payload: data,
+                    ..*command
+                };
+                let (status, data, _) = self.answer(now, source, &get);
+                (status, data)
+            } else {
+                (AemStatus::NOT_IMPLEMENTED, Vec::from(data))
+            };
+            if answer.len() + DYNAMIC_INFO_HEADER + data.len() > MAX_AEM_PAYLOAD {
+                break;
+            }
+            answer.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            answer.extend_from_slice(&[0, 0, status.0 << 3, 0]);
+            answer.extend_from_slice(&command_type.0.to_be_bytes());
+            answer.extend_from_slice(&data);
+            rest = &rest[DYNAMIC_INFO_HEADER + length..];
+        }
+        (AemStatus::SUCCESS, answer, false)
+    }
+
+    /// Tells the registered controllers every AUDIO_UNIT's rate is `rate`, but `except`'s.
+    fn notify_rate(&mut self, rate: u32, except: Option<u16>) {
+        for unit in (0..self.model.audio_units()).filter(|unit| Some(*unit) != except) {
+            let mut payload = Vec::from(DescriptorType::AUDIO_UNIT.0.to_be_bytes());
+            payload.extend_from_slice(&unit.to_be_bytes());
+            payload.extend_from_slice(&rate.to_be_bytes());
+            self.notify(AemCommandType::SET_SAMPLING_RATE, &payload, None);
+        }
+    }
+
+    /// Its descriptor of `descriptor_type` at `index`, as READ_DESCRIPTOR answers it: with the names controllers gave it and its inputs' buffer lengths.
+    fn descriptor_octets(&self, descriptor_type: DescriptorType, index: u16) -> Option<Vec<u8>> {
+        let mut octets = self.video_descriptor(descriptor_type, index).or_else(|| {
+            self.model.descriptor_with_extra(
+                descriptor_type,
+                index,
+                &self.entity_state(),
+                &self.extra_memory(),
+                self.video.units(),
+                &self.audio_latency,
+            )
+        })?;
+        if let Some(name) = self.names.get(&(descriptor_type, index))
+            && let Some(field) = octets.get_mut(4..4 + NAME_LENGTH)
+        {
+            field.copy_from_slice(&name_field(name));
+        }
+        if descriptor_type == DescriptorType::STREAM_INPUT
+            && let Some(length) = self.buffer_lengths.get(&index)
+            && let Some(field) = octets.get_mut(BUFFER_LENGTH_AT..BUFFER_LENGTH_AT + 4)
+        {
+            field.copy_from_slice(&length.to_be_bytes());
+        }
+        Some(octets)
+    }
+
+    /// The controller holding its lock, if one does: while it does, the program changes nothing a command would (AVB Core §5.2).
+    pub fn locked_by(&self) -> Option<EntityId> {
+        self.lock.map(|(holder, _)| holder)
+    }
+
+    /// States in stream input `index`'s descriptor how long its buffer holds a stream, in nanoseconds: at least [`MIN_BUFFER_LENGTH`], which it states until told (AVB Core §5.1).
+    pub fn set_buffer_length(&mut self, index: u16, nanoseconds: u32) {
+        self.buffer_lengths
+            .insert(index, nanoseconds.max(MIN_BUFFER_LENGTH));
+    }
+
+    /// The names controllers gave its descriptors beside the entity's and its streams', which its model holds, to keep across restarts (AVB Core §5.1).
+    pub fn descriptor_names(&self) -> impl Iterator<Item = (DescriptorType, u16, &str)> {
+        self.names
+            .iter()
+            .map(|(&(descriptor_type, index), name)| (descriptor_type, index, name.as_str()))
+    }
+
+    /// Gives a descriptor back the name a controller gave it before, as the entity starts; the entity's and its streams' are its model's.
+    pub fn restore_name(&mut self, descriptor_type: DescriptorType, index: u16, name: &str) {
+        let streams = [DescriptorType::STREAM_INPUT, DescriptorType::STREAM_OUTPUT];
+        if NAMED.contains(&descriptor_type) && !streams.contains(&descriptor_type) {
+            self.names.insert((descriptor_type, index), name.into());
         }
     }
 
@@ -2509,12 +3013,13 @@ impl Entity {
             }
         }
         mappings.sort();
-        if mappings != self.input_mappings[usize::from(port.index)] {
+        let changed = mappings != self.input_mappings[usize::from(port.index)];
+        if changed {
             self.input_mappings[usize::from(port.index)] = mappings;
             self.events
                 .push_back(EntityEvent::MappingsChanged { index: port.stream });
         }
-        (AemStatus::SUCCESS, echo, true)
+        (AemStatus::SUCCESS, echo, changed)
     }
 
     fn stream_format(
@@ -2558,6 +3063,7 @@ impl Entity {
             return (AemStatus::NO_SUCH_DESCRIPTOR, echo, false);
         };
         let mut answer = Vec::from(&payload[..4]);
+        let mut changed = false;
         if command_type == AemCommandType::SET_STREAM_FORMAT {
             if payload.len() < 12 {
                 return (AemStatus::BAD_ARGUMENTS, echo, false);
@@ -2572,6 +3078,7 @@ impl Entity {
                 return (AemStatus::STREAM_IS_RUNNING, answer, false);
             }
             if format != stream.current_format {
+                changed = true;
                 let before = stream.current_format;
                 stream.current_format = format;
                 self.events.push_back(EntityEvent::StreamFormatChanged {
@@ -2593,10 +3100,7 @@ impl Entity {
                     self.model.current_sampling_rate = rate;
                     self.events
                         .push_back(EntityEvent::SamplingRateChanged(rate));
-                    let mut payload = Vec::from(DescriptorType::AUDIO_UNIT.0.to_be_bytes());
-                    payload.extend_from_slice(&[0, 0]);
-                    payload.extend_from_slice(&rate.to_be_bytes());
-                    self.notify(AemCommandType::SET_SAMPLING_RATE, &payload, None);
+                    self.notify_rate(rate, None);
                     self.follow_rate(rate, Some((descriptor_type, index)));
                 }
             }
@@ -2606,7 +3110,7 @@ impl Entity {
             _ => &self.model.outputs,
         };
         answer.extend_from_slice(&stream[usize::from(index)].current_format.0.to_be_bytes());
-        (AemStatus::SUCCESS, answer, true)
+        (AemStatus::SUCCESS, answer, changed)
     }
 
     /// Keeps a stream output's max transit time its format's default where
@@ -2725,6 +3229,7 @@ impl Entity {
         }
     }
 
+    /// GET_NAME and SET_NAME, on every name its descriptors have (AVB Core §5.4): the entity's and its streams' in its model, any other's kept over its descriptor's.
     fn name(&mut self, command_type: AemCommandType, payload: &[u8]) -> (AemStatus, Vec<u8>, bool) {
         let echo = Vec::from(payload);
         if payload.len() < 8 {
@@ -2733,36 +3238,87 @@ impl Entity {
         let descriptor_type = DescriptorType(read_u16(payload, 0));
         let index = read_u16(payload, 2);
         let name_index = read_u16(payload, 4);
-        let model = &mut self.model;
-        let slot = match (descriptor_type, index, name_index) {
-            (DescriptorType::ENTITY, 0, 0) => Some(&mut model.entity_name),
-            (DescriptorType::ENTITY, 0, 1) => Some(&mut model.group_name),
-            (DescriptorType::STREAM_INPUT, index, 0) => model
-                .inputs
-                .get_mut(usize::from(index))
-                .map(|stream| &mut stream.name),
-            (DescriptorType::STREAM_OUTPUT, index, 0) => model
-                .outputs
-                .get_mut(usize::from(index))
-                .map(|stream| &mut stream.name),
-            _ => None,
+        let configuration = read_u16(payload, 6);
+        let configured = !matches!(
+            descriptor_type,
+            DescriptorType::ENTITY | DescriptorType::CONFIGURATION
+        );
+        if configured && configuration != 0 {
+            return (AemStatus::NO_SUCH_DESCRIPTOR, echo, false);
+        }
+        let mut name = match self.name_of(descriptor_type, index, name_index) {
+            Ok(name) => name,
+            Err(status) => return (status, echo, false),
         };
-        let Some(slot) = slot else {
-            return (AemStatus::NOT_SUPPORTED, echo, false);
-        };
+        let mut changed = false;
         if command_type == AemCommandType::SET_NAME {
             let Some(field) = payload.get(8..8 + NAME_LENGTH) else {
                 return (AemStatus::BAD_ARGUMENTS, echo, false);
             };
-            let text = crate::descriptor::aem_string(field);
-            if text != slot.as_str() {
-                *slot = text.into();
+            let text = String::from(crate::descriptor::aem_string(field));
+            if text != name {
+                let at = usize::from(index);
+                match (descriptor_type, name_index) {
+                    (DescriptorType::ENTITY, 0) => self.model.entity_name.clone_from(&text),
+                    (DescriptorType::ENTITY, _) => self.model.group_name.clone_from(&text),
+                    (DescriptorType::STREAM_INPUT, _) => {
+                        self.model.inputs[at].name.clone_from(&text)
+                    }
+                    (DescriptorType::STREAM_OUTPUT, _) => {
+                        self.model.outputs[at].name.clone_from(&text);
+                    }
+                    _ => {
+                        self.names.insert((descriptor_type, index), text.clone());
+                    }
+                }
                 self.events.push_back(EntityEvent::NameChanged);
+                name = text;
+                changed = true;
             }
         }
         let mut answer = Vec::from(&payload[..8]);
-        answer.extend_from_slice(&name_field(slot));
-        (AemStatus::SUCCESS, answer, true)
+        answer.extend_from_slice(&name_field(&name));
+        (AemStatus::SUCCESS, answer, changed)
+    }
+
+    /// The name at `name_index` of a descriptor, or why it has none: NO_SUCH_DESCRIPTOR where it has no such descriptor, NOT_SUPPORTED where the descriptor has no name, BAD_ARGUMENTS for a name index it lacks.
+    fn name_of(
+        &self,
+        descriptor_type: DescriptorType,
+        index: u16,
+        name_index: u16,
+    ) -> Result<String, AemStatus> {
+        if descriptor_type == DescriptorType::ENTITY {
+            return match (index, name_index) {
+                (0, 0) => Ok(self.model.entity_name.clone()),
+                (0, 1) => Ok(self.model.group_name.clone()),
+                (0, _) => Err(AemStatus::BAD_ARGUMENTS),
+                _ => Err(AemStatus::NO_SUCH_DESCRIPTOR),
+            };
+        }
+        let octets = self
+            .descriptor_octets(descriptor_type, index)
+            .ok_or(AemStatus::NO_SUCH_DESCRIPTOR)?;
+        if !NAMED.contains(&descriptor_type) {
+            return Err(AemStatus::NOT_SUPPORTED);
+        }
+        if name_index != 0 {
+            return Err(AemStatus::BAD_ARGUMENTS);
+        }
+        let field = octets
+            .get(4..4 + NAME_LENGTH)
+            .ok_or(AemStatus::NOT_SUPPORTED)?;
+        Ok(crate::descriptor::aem_string(field).into())
+    }
+
+    /// A GET_AS_PATH answer for AVB_INTERFACE `index`: the path from the grandmaster, as gPTP gives it.
+    fn as_path(&self, index: u16) -> Vec<u8> {
+        let mut answer = Vec::from(index.to_be_bytes());
+        answer.extend_from_slice(&(self.gptp.path.len() as u16).to_be_bytes());
+        for identity in &self.gptp.path {
+            answer.extend_from_slice(&identity.0.to_be_bytes());
+        }
+        answer
     }
 
     /// A GET_AVB_INFO answer for AVB_INTERFACE `index`.
@@ -3029,6 +3585,23 @@ fn refused(command: &AddressAccessPdu<'_>) -> (u16, Vec<u8>) {
         count += 1;
     }
     (count, echo)
+}
+
+/// A piece of dynamic state: the command telling it, the descriptor's type and index, and the name index.
+type StateKey = (u16, u16, u16, u16);
+
+/// An ADD_AUDIO_MAPPINGS or REMOVE_AUDIO_MAPPINGS payload for stream port input `port`.
+fn mappings_payload(port: u16, mappings: &[AudioMapping]) -> Vec<u8> {
+    let mut payload = Vec::from(DescriptorType::STREAM_PORT_INPUT.0.to_be_bytes());
+    payload.extend_from_slice(&port.to_be_bytes());
+    payload.extend_from_slice(&(mappings.len() as u16).to_be_bytes());
+    payload.extend_from_slice(&[0, 0]);
+    for mapping in mappings {
+        let mut octets = [0; 8];
+        mapping.encode(&mut octets);
+        payload.extend_from_slice(&octets);
+    }
+    payload
 }
 
 /// Stream `stream`'s `channels` channels to its clusters one to one.
