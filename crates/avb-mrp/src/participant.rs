@@ -356,6 +356,41 @@ impl Participant {
         }
     }
 
+    /// Sends what waits to be sent at the next `handle_timeout`, rather
+    /// than within JoinTime, as a Join that must leave before a frame.
+    pub fn hurry(&mut self, now: Duration) {
+        if let Some(at) = &mut self.join_at {
+            *at = (*at).min(now);
+        }
+    }
+
+    /// Starts again as the port's link comes up, to a peer that may be
+    /// another (802.1Q-2022 10.7.5.1): what a peer registered goes at
+    /// once, each with its Left, and all that is declared goes out as New
+    /// at the next `handle_timeout`.
+    pub fn restart(&mut self, now: Duration) {
+        for ((kind, _), attribute) in self.attributes.iter_mut() {
+            attribute.registrar = Registrar::Mt;
+            attribute.leave_at = None;
+            if let Some((value, _)) = attribute.registered.take() {
+                self.events.push_back(Registration::Left {
+                    attribute_type: *kind,
+                    value,
+                });
+            }
+            if attribute.applicant == Applicant::La || attribute.declared.is_none() {
+                attribute.applicant = Applicant::Vo;
+                attribute.declared = None;
+            } else {
+                attribute.applicant = Applicant::Vn;
+                self.join_at = Some(now);
+            }
+            attribute.send = None;
+        }
+        self.leave_all_due = false;
+        self.leave_all_at = now + self.leave_all_period();
+    }
+
     /// Declares the attribute `value` names, with `four_packed` for the
     /// types that carry one. Declaring it again with a different value or
     /// four-packed event sends the new one as a New, which the peer
@@ -1422,5 +1457,69 @@ mod tests {
             .filter(|decoded| declares(decoded, &stream))
             .count();
         assert!(times >= 8, "declared {times} times in 3 s");
+    }
+
+    /// As the link comes up again, what the old peer declared is gone at
+    /// once, and what is declared goes out as New at once; what was
+    /// leaving goes no more.
+    #[test]
+    fn a_restart_forgets_the_peer_and_declares_anew() {
+        let domain = msrp::Domain::CLASS_A.value();
+        let stream = advertise()[..8].to_vec();
+        let mut ours = Participant::new(msrp::FORMAT, ms(0), 29);
+        let mut peer = Participant::new(msrp::FORMAT, ms(0), 30);
+        ours.declare(ms(0), msrp::attribute::DOMAIN, domain.clone(), None);
+        ours.declare(ms(0), msrp::attribute::LISTENER, stream.clone(), Some(2));
+        ours.handle_timeout(ms(300));
+        while ours.poll_transmit().is_some() {}
+        peer.declare(ms(0), msrp::attribute::DOMAIN, domain.clone(), None);
+        peer.handle_timeout(ms(300));
+        while let Some(pdu) = peer.poll_transmit() {
+            ours.handle_pdu(ms(300), &pdu);
+        }
+        while ours.poll_event().is_some() {}
+        ours.withdraw(ms(400), msrp::attribute::LISTENER, &stream);
+
+        ours.restart(ms(400));
+        assert_eq!(
+            ours.poll_event(),
+            Some(Registration::Left {
+                attribute_type: msrp::attribute::DOMAIN,
+                value: domain.clone(),
+            })
+        );
+        assert_eq!(ours.poll_event(), None);
+        assert_eq!(ours.registered().count(), 0);
+        ours.handle_timeout(ms(400));
+        let pdu = ours.poll_transmit().expect("sent at once");
+        let values = mrpdu::decode(&pdu, &msrp::FORMAT).values;
+        assert_eq!(values.len(), 1, "{values:?}");
+        assert_eq!(values[0].value, domain);
+        assert_eq!(values[0].event, Event::New);
+
+        // The new peer's same Domain is news again.
+        peer.restart(ms(400));
+        peer.handle_timeout(ms(400));
+        while let Some(pdu) = peer.poll_transmit() {
+            ours.handle_pdu(ms(500), &pdu);
+        }
+        assert!(matches!(
+            ours.poll_event(),
+            Some(Registration::Joined { .. })
+        ));
+    }
+
+    /// A hurried Join leaves at the next `handle_timeout`.
+    #[test]
+    fn a_hurried_declaration_leaves_at_once() {
+        let mut ours = Participant::new(msrp::FORMAT, ms(0), 31);
+        ours.hurry(ms(10));
+        ours.handle_timeout(ms(10));
+        assert_eq!(ours.poll_transmit(), None);
+        let domain = msrp::Domain::CLASS_A.value();
+        ours.declare(ms(10), msrp::attribute::DOMAIN, domain, None);
+        ours.hurry(ms(10));
+        ours.handle_timeout(ms(10));
+        assert!(ours.poll_transmit().is_some());
     }
 }

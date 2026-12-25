@@ -174,6 +174,15 @@ impl Domain {
             .any(|domain| domain.class_id == self.class_id && domain.priority == self.priority)
     }
 
+    /// This class's domain once a peer declares `heard`: `heard` where it
+    /// is of this class on another priority or VLAN, which the port takes
+    /// and declares as its own; `None` where nothing changes, or `heard`
+    /// has a priority or VLAN no stream can use.
+    pub fn adopting(&self, heard: Domain) -> Option<Domain> {
+        let usable = heard.priority < 8 && (1..0x0fff).contains(&heard.vlan_id);
+        (heard.class_id == self.class_id && heard != *self && usable).then_some(heard)
+    }
+
     pub fn value(&self) -> Vec<u8> {
         let vlan = self.vlan_id.to_be_bytes();
         Vec::from([self.class_id, self.priority, vlan[0], vlan[1]])
@@ -684,6 +693,25 @@ mod tests {
         priority: 5,
         ..Domain::CLASS_C
     };
+
+    /// A port takes a peer's other values for the same class, and none no
+    /// stream can use.
+    #[test]
+    fn a_class_adopts_the_peers_priority_and_vlan() {
+        let heard = |class_id, priority, vlan_id| Domain {
+            class_id,
+            priority,
+            vlan_id,
+        };
+        let a = Domain::CLASS_A;
+        assert_eq!(a.adopting(heard(6, 4, 5)), Some(heard(6, 4, 5)));
+        assert_eq!(a.adopting(heard(6, 3, 5)), Some(heard(6, 3, 5)));
+        assert_eq!(a.adopting(a), None);
+        assert_eq!(a.adopting(heard(5, 4, 5)), None);
+        assert_eq!(a.adopting(heard(6, 8, 5)), None);
+        assert_eq!(a.adopting(heard(6, 4, 0)), None);
+        assert_eq!(a.adopting(heard(6, 4, 0xfff)), None);
+    }
 
     #[test]
     fn class_c_takes_its_priority_and_vlan_from_the_domain() {

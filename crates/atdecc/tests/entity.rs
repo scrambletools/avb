@@ -331,6 +331,39 @@ fn a_probe_answer_carries_the_streams_vlan() {
     assert_eq!(settled.map(|stream| stream.vlan_id), Some(7));
 }
 
+/// AVB Core 3.2: GET_AVB_INFO has the SR classes' defaults until the
+/// port takes others, which a registered controller hears.
+#[test]
+fn avb_info_tells_the_ports_sr_classes() {
+    use atdecc::AemCommandType as Aem;
+    use avb_mrp::msrp::Domain;
+    let mut entity = Entity::new(model(TALKER, "Talker", true), &[(STREAM, DESTINATION)]);
+    let now = Instant::from_nanos(1_000_000_000);
+    let interface = [DescriptorType::AVB_INTERFACE.0.to_be_bytes(), [0, 0]].concat();
+    aem(
+        &mut entity,
+        now,
+        FIRST,
+        Aem::REGISTER_UNSOLICITED_NOTIFICATION,
+        &[],
+    );
+    let info = aem(&mut entity, now, FIRST, Aem::GET_AVB_INFO, &interface);
+    assert_eq!(info.status, AemStatus::SUCCESS);
+    assert_eq!(info.payload[18..], [0, 2, 1, 3, 0, 2, 0, 2, 0, 2]);
+
+    let class_a = Domain {
+        priority: 4,
+        vlan_id: 5,
+        ..Domain::CLASS_A
+    };
+    entity.set_sr_classes([class_a, Domain::CLASS_B]);
+    entity.set_sr_classes([class_a, Domain::CLASS_B]);
+    let told = answers_of(&mut entity, Aem::GET_AVB_INFO);
+    assert_eq!(told.len(), 1, "told once");
+    assert!(told[0].unsolicited);
+    assert_eq!(told[0].payload[18..], [0, 2, 1, 4, 0, 5, 0, 2, 0, 2]);
+}
+
 /// Stopping and starting a stream are sent as AEM commands for the
 /// stream named, and finish with the entity's answer: an output has
 /// none to stop or start (AVB Core §5.4).

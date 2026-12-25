@@ -16,6 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
+use avb_mrp::msrp::Domain;
 use avb_net::MacAddress;
 
 use crate::ADP_ACMP_MULTICAST;
@@ -333,6 +334,8 @@ pub struct Entity {
     /// The sequence ID of its last AEM command, as CONTROLLER_AVAILABLE.
     aem_sequence: u16,
     acmp_sequence: u16,
+    /// SR classes A and B's domains on its port, as GET_AVB_INFO tells them.
+    sr_classes: [Domain; 2],
     /// What GET_LITE_STATUS answers, for an entity that supports AVB Lite.
     lite: Option<LiteStatus>,
     /// What GET_PROFILES lists.
@@ -430,6 +433,7 @@ impl Entity {
             registered: Vec::new(),
             aem_sequence: 0,
             acmp_sequence: 0,
+            sr_classes: [Domain::CLASS_A, Domain::CLASS_B],
             lite: None,
             profiles: Vec::new(),
             outputs,
@@ -1355,6 +1359,7 @@ impl Entity {
     /// registered with it, its lock and the entities it heard.
     pub fn take_over(&mut self, now: Instant, earlier: &Entity) {
         self.available_index = earlier.available_index;
+        self.sr_classes = earlier.sr_classes;
         self.registered.clone_from(&earlier.registered);
         self.aem_sequence = earlier.aem_sequence;
         for (key, name) in &earlier.names {
@@ -1550,6 +1555,7 @@ impl Entity {
             if let (Some(output), Some(before)) =
                 (self.outputs.get_mut(at), earlier.outputs.get(at))
             {
+                output.vlan_id = before.vlan_id;
                 output.reservation = before.reservation;
                 output.counters = before.counters;
             }
@@ -1614,6 +1620,23 @@ impl Entity {
         if path_now != path {
             self.notify(AemCommandType::GET_AS_PATH, &path_now, None);
         }
+    }
+
+    /// Takes the priority and VLAN of SR classes A and B on its port, as
+    /// MSRP's Domain declarations have them: registered controllers hear
+    /// the change (AVB Core 3.2). [`Self::set_output_vlan`] moves the
+    /// streams.
+    pub fn set_sr_classes(&mut self, classes: [Domain; 2]) {
+        if classes != self.sr_classes {
+            self.sr_classes = classes;
+            let info = self.avb_info(0);
+            self.notify(AemCommandType::GET_AVB_INFO, &info, None);
+        }
+    }
+
+    /// SR classes A and B's domains ([`Self::set_sr_classes`]).
+    pub fn sr_classes(&self) -> [Domain; 2] {
+        self.sr_classes
     }
 
     /// Takes a stream output's reservation, from MSRP.
@@ -3407,9 +3430,11 @@ impl Entity {
         answer.extend_from_slice(&self.gptp.propagation_delay.to_be_bytes());
         answer.push(self.gptp.domain);
         answer.push(flags.0);
-        // The SR classes: A on priority 3 and B on 2, both on VLAN 2.
         answer.extend_from_slice(&2u16.to_be_bytes());
-        answer.extend_from_slice(&[1, 3, 0, 2, 0, 2, 0, 2]);
+        for (traffic_class, domain) in [1, 0].into_iter().zip(self.sr_classes) {
+            answer.extend_from_slice(&[traffic_class, domain.priority]);
+            answer.extend_from_slice(&domain.vlan_id.to_be_bytes());
+        }
         answer
     }
 
@@ -3418,7 +3443,7 @@ impl Entity {
         let mut flags = StreamInfoFlags::STREAM_FORMAT_VALID;
         let mut stream_id = StreamId(0);
         let mut destination = MacAddress([0; 6]);
-        let mut vlan_id = SR_CLASS_VLAN;
+        let mut vlan_id = 0;
         let mut latency = 0;
         let mut failure = (0, 0);
         let mut flags_ex = 0u32;
@@ -3460,10 +3485,7 @@ impl Entity {
                     probing = 3;
                     stream_id = stream.stream_id;
                     destination = stream.destination;
-                    // A talker answering 0 means its SR class's VLAN.
-                    if stream.vlan_id != 0 {
-                        vlan_id = stream.vlan_id;
-                    }
+                    vlan_id = stream.vlan_id;
                     flags |= StreamInfoFlags::STREAM_ID_VALID
                         | StreamInfoFlags::STREAM_DEST_MAC_VALID
                         | StreamInfoFlags::STREAM_VLAN_ID_VALID;
@@ -3481,6 +3503,10 @@ impl Entity {
                 }
             }
             _ => return None,
+        }
+        // A talker answering 0 means its SR class's VLAN.
+        if vlan_id == 0 {
+            vlan_id = self.sr_classes[usize::from(format.is_class_b())].vlan_id;
         }
         let acmp_status = match descriptor_type {
             DescriptorType::STREAM_INPUT => self.inputs[usize::from(index)].probe_status.0 & 0x1f,

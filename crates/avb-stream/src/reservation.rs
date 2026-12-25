@@ -85,8 +85,10 @@ pub struct OwnParticipants {
     mvrp_socket: Arc<Socket>,
     msrp: Participant,
     mvrp: Participant,
-    /// The VLANs joined, VLAN 2 and those of the talkers listened to.
+    /// The VLANs joined, the classes' and those of the talkers listened to.
     vlans: HashSet<u16>,
+    /// SR class A and B's domains, as the bridge declares them.
+    domains: [Domain; 2],
     /// The listeners declared, by stream ID.
     listeners: HashSet<u64>,
     /// The talkers declared, by stream ID: Talker Advertise or Talker
@@ -105,6 +107,36 @@ pub struct OwnParticipants {
 struct HostFrames {
     msrp: Mutex<VecDeque<Vec<u8>>>,
     mvrp: Mutex<VecDeque<Vec<u8>>>,
+}
+
+impl OwnParticipants {
+    /// Declares an SR class's domain, joining its VLAN.
+    fn declare_domain(&mut self, since: Duration, domain: Domain) {
+        self.join(since, domain.vlan_id);
+        self.msrp
+            .declare(since, msrp::attribute::DOMAIN, domain.value(), None);
+    }
+
+    /// Takes a class's priority and VLAN from the bridge, declaring them
+    /// as the port's own (AVB Core 3.2).
+    fn adopt(&mut self, since: Duration) {
+        for heard in registered_domains(&self.msrp) {
+            for at in 0..self.domains.len() {
+                if let Some(domain) = self.domains[at].adopting(heard) {
+                    self.domains[at] = domain;
+                    self.declare_domain(since, domain);
+                }
+            }
+        }
+    }
+
+    /// Joins `vlan` through MVRP at once, before any frame goes on it.
+    fn join(&mut self, since: Duration, vlan: u16) {
+        if self.vlans.insert(vlan) {
+            self.mvrp.declare(since, mvrp::VID, mvrp::value(vlan), None);
+            self.mvrp.hurry(since);
+        }
+    }
 }
 
 impl HostFrames {
@@ -207,15 +239,12 @@ impl Reservation {
         }
     }
 
-    /// Joins VLAN 2 and class A and B's domains, which a program sharing
+    /// Declares class A and B's domains and joins their VLANs, which a program sharing
     /// its participant has done already.
     pub fn begin(&mut self, since: Duration) {
         if let Self::Own(own) = self {
-            own.vlans.insert(VLAN);
-            own.mvrp.declare(since, mvrp::VID, mvrp::value(VLAN), None);
-            for domain in [Domain::CLASS_A, Domain::CLASS_B] {
-                own.msrp
-                    .declare(since, msrp::attribute::DOMAIN, domain.value(), None);
+            for domain in own.domains {
+                own.declare_domain(since, domain);
             }
         }
     }
@@ -268,9 +297,7 @@ impl Reservation {
         } else {
             talker.vlan_id
         };
-        if own.vlans.insert(vlan) {
-            own.mvrp.declare(since, mvrp::VID, mvrp::value(vlan), None);
-        }
+        own.join(since, vlan);
         let state = if talker.failure.is_some() {
             ListenerState::AskingFailed
         } else {
@@ -299,9 +326,7 @@ impl Reservation {
         } else {
             talker.vlan_id
         };
-        if own.vlans.insert(vlan) {
-            own.mvrp.declare(since, mvrp::VID, mvrp::value(vlan), None);
-        }
+        own.join(since, vlan);
         declare_talker(&mut own.msrp, &mut own.talkers, since, talker);
     }
 
@@ -344,6 +369,7 @@ impl Reservation {
             }
             if !bytes.is_empty() {
                 own.msrp.handle_pdu(since, bytes);
+                own.adopt(since);
             }
         }
     }
@@ -460,11 +486,12 @@ impl Reservation {
     /// Sends what the program's own participants queued.
     pub fn send(&mut self) {
         if let Self::Own(own) = self {
-            while let Some(pdu) = own.msrp.poll_transmit() {
-                let _ = own.msrp_socket.send(avb_mrp::MSRP_DESTINATION, &pdu);
-            }
+            // A VLAN is joined before a talker on it is declared.
             while let Some(pdu) = own.mvrp.poll_transmit() {
                 let _ = own.mvrp_socket.send(avb_mrp::MVRP_DESTINATION, &pdu);
+            }
+            while let Some(pdu) = own.msrp.poll_transmit() {
+                let _ = own.msrp_socket.send(avb_mrp::MSRP_DESTINATION, &pdu);
             }
         }
     }
@@ -485,7 +512,7 @@ impl Reservation {
             own.msrp
                 .withdraw(since, attribute_type, &stream_id.to_be_bytes());
         }
-        for domain in [Domain::CLASS_A, Domain::CLASS_B] {
+        for domain in own.domains {
             own.msrp
                 .withdraw(since, msrp::attribute::DOMAIN, &domain.value());
         }
@@ -556,6 +583,7 @@ fn own<T: From<Input> + Send + 'static>(
         msrp: msrp_participant,
         mvrp: mvrp_participant,
         vlans: HashSet::new(),
+        domains: [Domain::CLASS_A, Domain::CLASS_B],
         listeners: HashSet::new(),
         talkers: HashMap::new(),
         stop,
