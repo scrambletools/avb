@@ -21,6 +21,9 @@
 //! stream's frames put back together picture by picture, each line in its
 //! place, with when its first and last lines are due.
 //!
+//! Each stream keeps to its reservation as the credit-based shaper has it
+//! (`shaper`): frames a thread is behind with go at the reserved rate.
+//!
 //! With `AVB_STREAM_TIMING` naming a file, each talker's thread writes
 //! there a line a second: how late it woke for its frames, how often it
 //! was already behind, how long building and sending them took, how late
@@ -44,6 +47,7 @@ pub mod recovered;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod reservation;
 pub mod rvf;
+pub mod shaper;
 pub mod talker;
 mod timing;
 pub mod uncertain;
@@ -51,6 +55,7 @@ pub mod uncertain;
 pub use clock::{GptpLine, MediaClock};
 pub use listener::{GroupListener, Listener, ListenerConfig, ListenerGroup, ListenerStats};
 pub use recovered::RecoveredClock;
+pub use shaper::Shaper;
 pub use talker::{
     GroupConfig, GroupStream, GroupTalker, Talker, TalkerConfig, TalkerGroup, TalkerStats,
 };

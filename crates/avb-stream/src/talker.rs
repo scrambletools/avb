@@ -8,6 +8,10 @@
 //! the same clock, its timestamps the presentation times of the samples
 //! they fall on. A [`Talker`] is a group of one.
 //!
+//! Each stream keeps to the bandwidth it reserves, as [`Shaper`] has it:
+//! frames the thread is behind with go at the reserved rate, and those
+//! that would then arrive too late are left out.
+//!
 //! Asked to, with [`TalkerGroup::start_ahead`], and where the interface's
 //! queue discipline keeps departure times, as fq does, the thread hands
 //! each frame over that far before it is due, stamped with the time it
@@ -42,6 +46,7 @@ use crate::lock::{Guard, Lock};
 use crate::media::{Media, Packetizer};
 use crate::meter::Peaks;
 use crate::recovered::{Fit, RecoveredClock, div_ceil};
+use crate::shaper::Shaper;
 use crate::timing::Timing;
 
 /// The VLAN tag's ethertype, and AVTP's.
@@ -663,6 +668,23 @@ fn ethernet_header(mac: MacAddress, stream: &GroupStream) -> [u8; ETHERNET_LEN] 
     header
 }
 
+/// The shaper of a stream of `media`, from what it reserves: a frame each
+/// interval of its class, or as many as its frames take where they come
+/// more often. One a class B interval or longer apart is shaped as class
+/// B, within what either class reserves.
+fn shaper(media: &Media) -> Shaper {
+    const CLASS_A: u64 = 125_000;
+    let frame = u16::try_from(media.pdu_length()).unwrap_or(u16::MAX);
+    let period = media.interval_nanos().max(1);
+    let interval = if period >= 2 * CLASS_A {
+        2 * CLASS_A
+    } else {
+        CLASS_A
+    };
+    let frames = u16::try_from(interval.div_ceil(period)).unwrap_or(u16::MAX);
+    Shaper::new(Duration::from_nanos(interval), frames, frame)
+}
+
 /// A stream the thread sends.
 struct Running {
     stream: GroupStream,
@@ -681,6 +703,8 @@ struct Running {
     frame_samples: u64,
     /// The first sample of its next frame.
     next: u64,
+    /// When its reservation lets that frame go.
+    shaper: Shaper,
     /// The mr bit its frames carry.
     media_reset: MediaReset,
     /// The tu bit its last frame carried.
@@ -744,6 +768,7 @@ impl Running {
             channels: usize::from(media.channels()),
             frame_samples: frame_samples.max(1),
             next: 0,
+            shaper: shaper(&media),
             media_reset: MediaReset::default(),
             uncertain: false,
             stamped_back: 0,
@@ -1055,26 +1080,32 @@ fn run(
                 shared.group.clock_resets.fetch_add(1, Ordering::Relaxed);
             }
         }
-        // The stream whose frame is due first.
-        let Some((place, due)) = running
+        // The stream whose frame may go first: when it is due, or later
+        // where the stream is behind and its reservation holds it.
+        let Some((place, due, departure, goes)) = running
             .iter()
             .enumerate()
             .filter_map(|(place, stream)| {
-                stream
-                    .as_ref()
-                    .map(|stream| (place, timeline.at(stream.next)))
+                let stream = stream.as_ref()?;
+                let due = timeline.at(stream.next);
+                let departure = clock.monotonic_at(due);
+                Some((place, due, departure, stream.shaper.ready(departure)))
             })
-            .min_by_key(|(_, due)| *due)
+            .min_by_key(|(_, _, _, goes)| *goes)
         else {
             std::thread::sleep(LONGEST_SLEEP);
             continue;
         };
-        // When the frame should leave, and when the thread hands it over:
+        // How long it is held, and when the thread hands it over:
         // on the card, its launch time on the card's clock, where gptpd
         // keeps that clock near CLOCK_TAI, handed over well ahead; else
         // sent when due, or handed over `ahead` to a queue keeping times.
-        let departure = clock.monotonic_at(due);
-        let mut launch_at = if card { clock.card_at(due) } else { None };
+        let held = goes.saturating_sub(departure).as_nanos() as i64;
+        let mut launch_at = if card {
+            clock.card_at(due + held)
+        } else {
+            None
+        };
         if launch_at.is_some() != launching && sender.launch_on_card(launch_at.is_some()).is_ok() {
             launching = launch_at.is_some();
             shared.group.launching.store(launching, Ordering::Relaxed);
@@ -1086,7 +1117,7 @@ fn run(
             Some(_) => CARD_AHEAD,
             None => ahead.unwrap_or_default(),
         };
-        let wake = departure.saturating_sub(lead);
+        let wake = goes.saturating_sub(lead);
         let now = monotonic_now();
         // How late the thread woke from its sleep, where timing is kept;
         // none where it was behind already.
@@ -1144,7 +1175,7 @@ fn run(
         // time is far enough ahead.
         let presents_ahead = transit - stream.stamped_back;
         let allowed = (presents_ahead - CROSSING).max(presents_ahead / 2);
-        let now = clock.now();
+        let now = clock.now().max(due + held);
         if now - due > allowed {
             // Too late to arrive in time, as when the thread woke late:
             // the stream goes on from its first frame late by half the
@@ -1164,7 +1195,7 @@ fn run(
         // The thread can be held up after the check as well, reading the
         // source or preempted: a frame that would now arrive late is left
         // out, the packetizer having counted past it already.
-        if clock.now() - due > allowed {
+        if clock.now().max(due + held) - due > allowed {
             stream.next += stream.frame_samples();
             if let Some(blocks) = &stream.blocks {
                 blocks.left_out(stream.block_samples() as u64);
@@ -1181,12 +1212,12 @@ fn run(
                 let soonest = clock.card_at(clock.now()).map_or(at, |now| now + CARD_LATE);
                 at.max(soonest).max(last_launch)
             }
-            None => departure.max(monotonic_now() + LATE_STAMP).as_nanos() as u64,
+            None => goes.max(monotonic_now() + LATE_STAMP).as_nanos() as u64,
         };
         if let Some(at) = launch_at {
             // Launched past the allowance, it would arrive late: left
             // out, as above.
-            if stamp.saturating_sub(at) > allowed as u64 {
+            if stamp.saturating_sub(at) > (allowed - held).max(0) as u64 {
                 stream.next += stream.frame_samples();
                 if let Some(blocks) = &stream.blocks {
                     blocks.left_out(stream.block_samples() as u64);
@@ -1197,6 +1228,12 @@ fn run(
             }
             last_launch = stamp;
         }
+        let went = match (launch_at, ahead) {
+            (Some(at), _) => goes + Duration::from_nanos(stamp.saturating_sub(at)),
+            (None, Some(_)) => Duration::from_nanos(stamp),
+            (None, None) => monotonic_now(),
+        };
+        stream.shaper.sent(departure, went);
         let built = timing.on().then(monotonic_now);
         let mut went_out = false;
         for destination in &stream.stream.destinations {
@@ -1309,6 +1346,25 @@ fn restart(running: &mut [Option<Running>], timeline: &mut Timeline, clock: &Med
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No stream is shaped slower than it sends, nor faster than its
+    /// class's reservation, a frame each interval.
+    #[test]
+    fn each_stream_is_shaped_to_its_reservation() {
+        let slot = |frame_nanos: u64, octets: u16| {
+            Shaper::new(Duration::from_nanos(frame_nanos), 1, octets)
+        };
+        let of = |format| {
+            let media = Media::of(StreamFormat(format)).unwrap();
+            (shaper(&media), media)
+        };
+        let (class_a, media) = of(0x0205_0220_0200_6000);
+        assert_eq!(media.interval_nanos(), 125_000);
+        assert_eq!(class_a, slot(125_000, media.pdu_length() as u16));
+        let (class_b, media) = of(0x0205_0220_0080_C000);
+        assert_eq!(media.interval_nanos(), 250_000);
+        assert_eq!(class_b, slot(250_000, media.pdu_length() as u16));
+    }
 
     /// Samples map to gPTP time exactly, every stream's frames on its
     /// interval: 6 samples at 48 kHz each 125 µs, 12 each 250 µs.

@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 atdecc.workspace = true
+avb-mrp.workspace = true
 avb-net = { workspace = true, features = ["std"] }
 cpal = "0.18"
 gptp = { workspace = true }
