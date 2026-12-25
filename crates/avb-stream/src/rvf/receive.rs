@@ -408,6 +408,7 @@ mod tests {
                 monotonic: now,
                 gptp: now,
                 rate: 1.0,
+                grandmaster: 0,
             })
         });
         let counts = Arc::new(Counts::default());

@@ -141,7 +141,9 @@ pub struct TalkerStats {
     pub frames_late: u64,
     /// Times the media clock started again, which the mr bit tells.
     pub media_resets: u64,
-    /// Of those, the ones for gPTP time jumping, as to a grandmaster of
+    /// Times the tu bit changed, which tells that timestamps may be off.
+    pub timestamps_uncertain: u64,
+    /// Of the media resets, the ones for gPTP time jumping, as to a grandmaster of
     /// other time, or going back.
     pub clock_resets: u64,
     /// Times the input dropped frames as its device ran far ahead, and
@@ -174,6 +176,7 @@ pub struct TalkerStats {
 #[derive(Default)]
 struct StreamCounters {
     frames_sent: AtomicU64,
+    timestamps_uncertain: AtomicU64,
     frames_late: AtomicU64,
     send_errors: AtomicU64,
     peaks: Peaks,
@@ -425,6 +428,11 @@ impl TalkerGroup {
             frames_sent,
             frames_late,
             media_resets: read(&group.media_resets),
+            timestamps_uncertain: self
+                .shared
+                .counters
+                .get(place)
+                .map_or(0, |counters| read(&counters.timestamps_uncertain)),
             clock_resets: read(&group.clock_resets),
             adjustments: read(&group.adjustments),
             underruns: read(&group.underruns),
@@ -675,6 +683,8 @@ struct Running {
     next: u64,
     /// The mr bit its frames carry.
     media_reset: MediaReset,
+    /// The tu bit its last frame carried.
+    uncertain: bool,
     /// How far its presentation times are taken back toward its samples'
     /// capture, in nanoseconds, and whether its source has said its wait.
     stamped_back: i64,
@@ -735,6 +745,7 @@ impl Running {
             frame_samples: frame_samples.max(1),
             next: 0,
             media_reset: MediaReset::default(),
+            uncertain: false,
             stamped_back: 0,
             lag_known: false,
         }
@@ -1147,6 +1158,8 @@ fn run(
             continue;
         }
         let muted = counters.muted.load(Ordering::Relaxed);
+        let uncertain = clock.uncertain();
+        stream.packetizer.set_uncertain(uncertain);
         let block = stream.build(due + presents_ahead, &counters.peaks, muted);
         // The thread can be held up after the check as well, reading the
         // source or preempted: a frame that would now arrive late is left
@@ -1196,6 +1209,11 @@ fn run(
                 Ok(()) => {
                     counters.frames_sent.fetch_add(1, Ordering::Relaxed);
                     stream.media_reset.sent();
+                    if std::mem::replace(&mut stream.uncertain, uncertain) != uncertain {
+                        counters
+                            .timestamps_uncertain
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     went_out = true;
                 }
                 // The card's queue refuses a frame whose launch time it

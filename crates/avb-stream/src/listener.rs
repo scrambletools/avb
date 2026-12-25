@@ -20,6 +20,7 @@ use crate::audio::{Arrived, BlockSink, DeviceFault, Output, Presented, Sink};
 use crate::lock::Lock;
 use crate::media::{self, Media};
 use crate::meter::Peaks;
+use crate::uncertain::{self, FreeRun};
 use crate::{MediaClock, RecoveredClock, crf};
 
 /// How long without a frame before the stream counts as interrupted.
@@ -64,6 +65,8 @@ pub struct ListenerStats {
     pub unsupported_formats: u64,
     pub late: u64,
     pub early: u64,
+    /// Times the tu bit changed, which tells that timestamps may be off.
+    pub timestamps_uncertain: u64,
     /// Frames the socket had no room for, its thread behind: not Milan's,
     /// but what tells a stream's frames lost here from lost on the way.
     pub socket_drops: u64,
@@ -91,6 +94,7 @@ struct Counters {
     unsupported_formats: AtomicU64,
     late: AtomicU64,
     early: AtomicU64,
+    timestamps_uncertain: AtomicU64,
     socket_drops: AtomicU64,
     locked: AtomicBool,
     peak: AtomicU32,
@@ -118,6 +122,7 @@ impl Default for Counters {
             unsupported_formats: AtomicU64::new(0),
             late: AtomicU64::new(0),
             early: AtomicU64::new(0),
+            timestamps_uncertain: AtomicU64::new(0),
             socket_drops: AtomicU64::new(0),
             locked: AtomicBool::new(false),
             peak: AtomicU32::new(0),
@@ -269,6 +274,7 @@ impl ListenerGroup {
             unsupported_formats: read(&counters.unsupported_formats),
             late: read(&counters.late),
             early: read(&counters.early),
+            timestamps_uncertain: read(&counters.timestamps_uncertain),
             socket_drops: read(&counters.socket_drops),
             locked: counters.locked.load(Ordering::Relaxed),
             realtime: self.shared.realtime.load(Ordering::Relaxed),
@@ -423,6 +429,7 @@ struct Running {
     counters: Arc<Counters>,
     expected: Option<u8>,
     last: Instant,
+    free: FreeRun,
     /// Its samples in the order its channel map plays them.
     mapped: Vec<f32>,
     /// A frame's samples as words, for a program's sink.
@@ -535,6 +542,7 @@ fn take_changes(shared: &Shared, running: &mut [Option<Running>]) {
                     counters: counters.get(place).cloned().unwrap_or_default(),
                     expected: None,
                     last: Instant::now(),
+                    free: FreeRun::default(),
                     mapped: Vec::new(),
                     words: Vec::new(),
                 }
@@ -559,6 +567,7 @@ fn take_frame(stream: &mut Running, frame: &[u8], samples: &mut Vec<f32>, clock:
         counters,
         expected,
         last,
+        free,
         mapped,
         words,
     } = stream;
@@ -582,6 +591,15 @@ fn take_frame(stream: &mut Running, frame: &[u8], samples: &mut Vec<f32>, clock:
         counters.unsupported_formats.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    *last = Instant::now();
+    if free.take(*last, uncertain::marked(pdu)) {
+        counters
+            .timestamps_uncertain
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    // While timestamps may be off, the clock recovered and the device run
+    // on as they were (AVB Core 2.3).
+    let runs_free = free.runs(*last);
     let now = clock.now();
     // How far ahead a presentation time is, from the low 32 bits of gPTP
     // time.
@@ -590,7 +608,7 @@ fn take_frame(stream: &mut Running, frame: &[u8], samples: &mut Vec<f32>, clock:
     // audio stream's first sample's presentation time, each frame its
     // samples on, made whole from gPTP time, which a hardware clock must
     // give for its high bits to be right.
-    if let Some(recovered) = &opened.config.recovered {
+    if let Some(recovered) = opened.config.recovered.as_ref().filter(|_| !runs_free) {
         match &opened.media {
             Media::Crf(layout) => {
                 if let Some((crf, timestamps)) = crf::Header::decode(pdu) {
@@ -619,7 +637,6 @@ fn take_frame(stream: &mut Running, frame: &[u8], samples: &mut Vec<f32>, clock:
             }
         }
     }
-    *last = Instant::now();
     counters.frames_received.fetch_add(1, Ordering::Relaxed);
     let missed = expected.map_or(0, |wanted| header.sequence.wrapping_sub(wanted));
     if missed != 0 {
@@ -681,7 +698,7 @@ fn take_frame(stream: &mut Running, frame: &[u8], samples: &mut Vec<f32>, clock:
         }
         None => &*samples,
     };
-    output.write(samples, presented);
+    output.write(samples, presented.filter(|_| !runs_free));
     if header.sequence == 0 {
         counters
             .drift_ppm

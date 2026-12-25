@@ -4,7 +4,7 @@
 
 use atdecc::stream_format::StreamFormat;
 
-use crate::{aaf, am824, crf};
+use crate::{aaf, am824, crf, uncertain};
 
 /// A PDU's samples: levels from -1 to 1, or 32-bit words.
 #[derive(Clone, Copy)]
@@ -112,6 +112,8 @@ pub struct Packetizer {
     sequence: u8,
     /// AM824's count of data blocks sent.
     dbc: u8,
+    /// The tu bit its PDUs carry.
+    uncertain: bool,
 }
 
 impl Packetizer {
@@ -121,7 +123,13 @@ impl Packetizer {
             stream_id,
             sequence: 0,
             dbc: 0,
+            uncertain: false,
         }
+    }
+
+    /// Whether the PDUs from the next on say their timestamps may be off ([`crate::uncertain`]).
+    pub fn set_uncertain(&mut self, uncertain: bool) {
+        self.uncertain = uncertain;
     }
 
     /// Writes the next PDU into `out`, `media`'s PDU length: `samples`
@@ -208,6 +216,7 @@ impl Packetizer {
                 crf::write_timestamps(presentation, &layout, &mut out[crf::HEADER_LEN..]);
             }
         }
+        uncertain::mark(out, self.uncertain);
         self.sequence = self.sequence.wrapping_add(1);
     }
 

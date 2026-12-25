@@ -46,6 +46,7 @@ pub mod reservation;
 pub mod rvf;
 pub mod talker;
 mod timing;
+pub mod uncertain;
 
 pub use clock::{GptpLine, MediaClock};
 pub use listener::{GroupListener, Listener, ListenerConfig, ListenerGroup, ListenerStats};

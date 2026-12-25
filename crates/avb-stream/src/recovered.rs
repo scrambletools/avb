@@ -20,6 +20,9 @@ const LEAST_SPAN: i64 = 250_000_000;
 /// How far from its nominal rate the clock may run, in parts per million,
 /// before its stream is taken for a broken one.
 const MOST_PPM: i128 = 1000;
+/// The longest gap between timestamps, in nanoseconds, a recovered clock
+/// is counted on across: past the longest a listener lets it run free.
+const MOST_GAP: f64 = 6e9;
 
 /// The recovered clock as a line: event `event` at gPTP time `time`, each
 /// next one `period` on.
@@ -148,7 +151,12 @@ impl RecoveredClock {
             state.restart();
         }
         let interval = i64::from(interval);
-        let nominal = interval as f64 * 1e9 / f64::from(base_frequency);
+        // A recovered clock's own period spans a gap closer than the nominal.
+        let nominal = state.fit.map_or_else(
+            || interval as f64 * 1e9 / f64::from(base_frequency),
+            |fit| interval as f64 * fit.period as f64 / 4_294_967_296.0,
+        );
+        let most = (MOST_GAP / nominal).max(1000.0);
         let nominal_period = (1_000_000_000i128 << 32) / i128::from(base_frequency);
         for time in timestamps {
             let time = time as i64;
@@ -159,7 +167,7 @@ impl RecoveredClock {
                     // is a clock that jumped.
                     let gap = (time - last_time) as f64;
                     let intervals = (gap / nominal).round();
-                    if !(1.0..=1000.0).contains(&intervals)
+                    if !(1.0..=most).contains(&intervals)
                         || (gap - intervals * nominal).abs() > nominal / 100.0
                     {
                         state.restart();
@@ -263,6 +271,20 @@ mod tests {
         let fit = clock.fit().expect("locked");
         assert!((fit.ppm() - 20.0).abs() < 0.05, "{}", fit.ppm());
         assert_eq!(fit.event, 3999 * 6);
+    }
+
+    /// Timestamps left out for seconds, as while they are uncertain, leave a clock off the nominal rate recovered.
+    #[test]
+    fn a_clock_runs_free_over_a_gap() {
+        let clock = RecoveredClock::new();
+        let period = 125_000.0 / (1.0 + 50e-6);
+        let time = |frame: u64| 2_000_000_000 + (frame as f64 * period) as u64;
+        for frame in (0..16_000).chain(56_000..60_000) {
+            clock.take([time(frame)], 6, 48_000, false);
+        }
+        let fit = clock.fit().expect("locked");
+        assert_eq!((fit.generation, fit.event), (0, 59_999 * 6));
+        assert!((fit.ppm() - 50.0).abs() < 0.05, "{}", fit.ppm());
     }
 
     /// Lost frames leave the count of events as it was; a jump, a media

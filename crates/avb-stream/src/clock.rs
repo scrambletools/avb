@@ -24,7 +24,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use avb_net::clock::monotonic_now;
+use gptp::ClockIdentity;
 use gptp::time::{Mapping, State};
+
+use crate::uncertain::HOLD;
 
 /// How often gptpd's mapping is read again.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -144,6 +147,8 @@ pub struct GptpLine {
     pub monotonic: i64,
     pub gptp: i64,
     pub rate: f64,
+    /// The grandmaster's identity, or 0 where the app can't tell.
+    pub grandmaster: u64,
 }
 
 impl GptpLine {
@@ -152,7 +157,7 @@ impl GptpLine {
         Mapping {
             generation: 0,
             state: State::Following,
-            grandmaster: gptp::ClockIdentity(0),
+            grandmaster: gptp::ClockIdentity(self.grandmaster),
             updated: self.monotonic,
             monotonic: self.monotonic,
             at_monotonic: i128::from(self.gptp),
@@ -190,6 +195,13 @@ pub struct MediaClock {
     /// A grandmaster's time is followed, or this system's given, as gptpd
     /// last said within the second.
     locked: AtomicBool,
+    /// The grandmaster last followed, until the line goes unread past
+    /// [`STALE`].
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    grandmaster: Mutex<Option<ClockIdentity>>,
+    /// Until when, in monotonic nanoseconds, a change of grandmaster
+    /// leaves gPTP time uncertain.
+    uncertain_until: AtomicI64,
     /// Counts the discontinuities: the first grandmaster's line, the first
     /// after the line went unread past [`STALE`], and each that does not
     /// carry the last one on.
@@ -253,6 +265,8 @@ impl MediaClock {
             candidate: Mutex::new(None),
             measured: AtomicI64::new(i64::MIN),
             locked: AtomicBool::new(false),
+            grandmaster: Mutex::new(None),
+            uncertain_until: AtomicI64::new(i64::MIN),
             generation: AtomicU32::new(0),
             last_step: AtomicI64::new(0),
             card: Line::new(),
@@ -311,6 +325,10 @@ impl MediaClock {
     fn take(&self, mapping: Option<Mapping>, since: i64) {
         if since > STALE.as_nanos() as i64 {
             self.held.store(false, Ordering::Relaxed);
+            *self
+                .grandmaster
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
         }
         self.apply(mapping);
     }
@@ -335,9 +353,19 @@ impl MediaClock {
             .at_monotonic
             .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
         let held = self.held.load(Ordering::Relaxed);
+        let before = self
+            .grandmaster
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(mapping.grandmaster);
+        let regained = !self.locked.load(Ordering::Relaxed);
+        if before.is_some_and(|before| regained || before != mapping.grandmaster) {
+            self.hold_uncertain();
+        }
         let step = base - self.line.gptp_at(mapping.monotonic);
         let carried = held && step.abs() <= CARRIED;
         if held && !carried {
+            self.hold_uncertain();
             let seen = match *candidate {
                 Some(waiting) if (base - waiting.gptp_at(mapping.monotonic)).abs() <= CARRIED => {
                     waiting.seen + 1
@@ -376,6 +404,22 @@ impl MediaClock {
         }
         self.held.store(true, Ordering::Relaxed);
         self.locked.store(true, Ordering::Relaxed);
+    }
+
+    /// gPTP time is uncertain from now for [`HOLD`].
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn hold_uncertain(&self) {
+        self.uncertain_until.store(
+            monotonic_nanos() + HOLD.as_nanos() as i64,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Whether a talker's timestamps on this clock may be off, which its
+    /// frames' tu bit tells (AVB Core 2.3): it follows no grandmaster, or
+    /// the grandmaster changed or its time jumped within the last 250 ms.
+    pub fn uncertain(&self) -> bool {
+        !self.locked() || monotonic_nanos() < self.uncertain_until.load(Ordering::Relaxed)
     }
 
     /// Whether gPTP time is a grandmaster's, followed or this system's,
@@ -433,7 +477,6 @@ impl MediaClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gptp::ClockIdentity;
 
     /// A grandmaster at `base` ns when the monotonic clock read `at`,
     /// running `rate` times as fast, in generation `generation`.
@@ -471,6 +514,7 @@ mod tests {
                 monotonic: monotonic_nanos(),
                 gptp: base,
                 rate: 1.0,
+                grandmaster: 7,
             })
         });
         assert!(clock.locked());
@@ -480,6 +524,50 @@ mod tests {
         clock.refresh(true);
         assert!(!clock.locked());
         assert!((clock.now() - base).abs() < SECOND);
+    }
+
+    /// A talker's timestamps are uncertain without a grandmaster, and for 250 ms after it changed, came back or its time jumped, but not as its clock starts.
+    #[test]
+    fn time_is_uncertain_around_a_change_of_grandmaster() {
+        let at = |tenths: i64| {
+            mapping(
+                1,
+                tenths * SECOND / 10,
+                i128::from(tenths) * 100_000_000,
+                1.0,
+            )
+        };
+        let settle = |clock: &MediaClock| clock.uncertain_until.store(i64::MIN, Ordering::Relaxed);
+        let clock = MediaClock::monotonic();
+        assert!(clock.uncertain(), "no grandmaster");
+        clock.apply(Some(at(0)));
+        assert!(!clock.uncertain(), "the first it follows");
+        // Another carries its time on: no discontinuity, but a change.
+        let other = Mapping {
+            grandmaster: ClockIdentity(9),
+            ..at(1)
+        };
+        clock.apply(Some(other));
+        assert_eq!(clock.generation(), 1);
+        assert!(clock.uncertain());
+        std::thread::sleep(HOLD + Duration::from_millis(20));
+        assert!(!clock.uncertain(), "250 ms on");
+        clock.apply(None);
+        assert!(clock.uncertain(), "none followed");
+        clock.apply(Some(other));
+        assert!(clock.locked() && clock.uncertain(), "back just now");
+        settle(&clock);
+        // Its time jumps: uncertain from the first record, before it is taken.
+        clock.apply(Some(Mapping {
+            at_monotonic: 5 * i128::from(SECOND),
+            ..other
+        }));
+        assert_eq!(clock.generation(), 1);
+        assert!(clock.uncertain());
+        settle(&clock);
+        // Unread for long, what changed meanwhile is long past.
+        clock.take(Some(at(50)), 2 * SECOND);
+        assert!(!clock.uncertain());
     }
 
     #[test]
