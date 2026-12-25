@@ -118,6 +118,8 @@ pub struct Depacketizer {
     picture: Option<Picture>,
     /// The only picture size taken, in pixels, where one is set.
     size: Option<(u16, u16)>,
+    /// The only RFC 2435 type taken, where one is set.
+    only_kind: Option<u8>,
     /// The tables of each quality from 128 to 254, as they came once.
     known: Vec<Option<Vec<u8>>>,
     last: Option<u8>,
@@ -136,6 +138,11 @@ impl Depacketizer {
     /// Leaves out pictures of any size but `width` by `height` pixels, as a listener that lists only that one.
     pub fn only_size(&mut self, width: u32, height: u32) {
         self.size = u16::try_from(width).ok().zip(u16::try_from(height).ok());
+    }
+
+    /// Leaves out pictures of any type but `kind`: 0 for 4:2:2, 1 for 4:2:0.
+    pub fn only_kind(&mut self, kind: u8) {
+        self.only_kind = Some(kind);
     }
 
     /// Takes a frame's payload, numbered `sequence`: the picture it ends,
@@ -191,7 +198,9 @@ impl Depacketizer {
                 self.dropped += 1;
             }
             let size = (u16::from(width) * 8, u16::from(height) * 8);
-            if self.size.is_some_and(|only| only != size) {
+            if self.size.is_some_and(|only| only != size)
+                || self.only_kind.is_some_and(|only| only != kind)
+            {
                 self.dropped += 1;
                 return Some(());
             }
@@ -589,5 +598,9 @@ mod tests {
         assert_eq!(depacketizer.push(2, &payloads[0], true), None);
         depacketizer.only_size(320, 240);
         assert!(depacketizer.push(3, &payloads[0], true).is_some());
+        depacketizer.only_kind(0);
+        assert_eq!(depacketizer.push(4, &payloads[0], true), None);
+        depacketizer.only_kind(1);
+        assert!(depacketizer.push(5, &payloads[0], true).is_some());
     }
 }

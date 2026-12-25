@@ -14,7 +14,7 @@ use std::sync::mpsc::{SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use atdecc::stream_format::StreamFormat;
+use atdecc::stream_format::{Cvf, FormatKind, StreamFormat};
 use avb_net::MacAddress;
 use avb_net::stream::FrameReceiver;
 
@@ -159,7 +159,7 @@ impl Taking {
         }
     }
 
-    /// Takes only pictures of `format`: its codec, and for MJPEG its picture size.
+    /// Takes only pictures of `format`: its codec, and for MJPEG its type and picture size.
     pub fn only_format(&mut self, format: StreamFormat) {
         let Some(video) = cvf::video_format(format) else {
             return;
@@ -167,6 +167,9 @@ impl Taking {
         self.codec = Some(video.codec);
         if let Some((width, height)) = video.size {
             self.jpeg.only_size(width, height);
+        }
+        if let FormatKind::Cvf(Cvf::Mjpeg(jpeg)) = format.kind() {
+            self.jpeg.only_kind(jpeg.jpeg_type);
         }
     }
 

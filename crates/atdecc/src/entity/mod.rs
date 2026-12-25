@@ -235,7 +235,11 @@ enum Probe {
 #[derive(Debug, Clone)]
 struct Input {
     binding: Option<InputBinding>,
+    /// The bound stream's ID, as last found (AVB Core 4.1).
+    bound_stream: Option<StreamId>,
     probe: Option<Probe>,
+    /// The last probe found nothing, and the next waits its turn.
+    unanswered: bool,
     /// The status of the last probe.
     probe_status: AcmpStatus,
     reservation: InputReservation,
@@ -398,7 +402,9 @@ impl Entity {
             .iter()
             .map(|_| Input {
                 binding: None,
+                bound_stream: None,
                 probe: None,
+                unanswered: false,
                 probe_status: AcmpStatus::SUCCESS,
                 reservation: InputReservation::default(),
                 counters: [0; 32],
@@ -1259,6 +1265,7 @@ impl Entity {
             && !matches!(input.probe, Some(Probe::Waiting { .. }))
         {
             input.probe = Some(Probe::Due(now));
+            input.unanswered = false;
         }
     }
 
@@ -1270,9 +1277,49 @@ impl Entity {
             return;
         };
         input.binding = Some(binding);
+        input.bound_stream = None;
         input.probe = Some(Probe::Due(now));
+        input.unanswered = false;
         self.events
             .push_back(EntityEvent::InputBound { index, binding });
+    }
+
+    /// Gives an input bound by [`Entity::restore_binding`] the stream ID it had, to settle on its talker's declaration where no probe is answered.
+    pub fn restore_bound_stream(&mut self, index: u16, stream_id: StreamId) {
+        if let Some(input) = self.inputs.get_mut(usize::from(index))
+            && input.binding.is_some()
+        {
+            input.bound_stream = Some(stream_id);
+        }
+    }
+
+    /// The stream ID of a bound input's stream as last found, to keep with its binding.
+    pub fn bound_stream(&self, index: u16) -> Option<StreamId> {
+        self.inputs.get(usize::from(index))?.bound_stream
+    }
+
+    /// The stream a bound input whose probe found nothing would settle on, were its talker declared ([`Entity::settle_input`]).
+    pub fn awaited_stream(&self, index: u16) -> Option<StreamId> {
+        let input = self.inputs.get(usize::from(index))?;
+        input.bound_stream.filter(|_| {
+            input.binding.is_some()
+                && input.unanswered
+                && matches!(input.probe, Some(Probe::Due(_)))
+        })
+    }
+
+    /// Settles input `index` on the stream it awaits, as its talker declares it with MSRP (AVB Core 4.3); whether it did.
+    pub fn settle_input(&mut self, index: u16, stream: ProbedStream) -> bool {
+        if self.awaited_stream(index) != Some(stream.stream_id) {
+            return false;
+        }
+        let input = &mut self.inputs[usize::from(index)];
+        input.probe = Some(Probe::Settled(stream));
+        input.unanswered = false;
+        self.events
+            .push_back(EntityEvent::InputSettled { index, stream });
+        self.notify_stream_info(DescriptorType::STREAM_INPUT, index);
+        true
     }
 
     /// The stream a bound input's probe found.
@@ -1511,7 +1558,9 @@ impl Entity {
             let at = usize::from(index);
             if let (Some(input), Some(before)) = (self.inputs.get_mut(at), earlier.inputs.get(at)) {
                 input.binding = before.binding;
+                input.bound_stream = before.bound_stream;
                 input.probe = before.probe;
+                input.unanswered = before.unanswered;
                 input.probe_status = before.probe_status;
                 input.reservation = before.reservation;
                 input.counters = before.counters;
@@ -1936,6 +1985,7 @@ impl Entity {
                 && !matches!(input.probe, Some(Probe::Waiting { .. }))
             {
                 input.probe = Some(Probe::Due(now));
+                input.unanswered = false;
             }
         }
     }
@@ -1951,6 +2001,7 @@ impl Entity {
             {
                 let settled = matches!(input.probe, Some(Probe::Settled(_)));
                 input.probe = Some(Probe::Due(now + PROBE_RETRY));
+                input.unanswered = false;
                 if settled {
                     self.events.push_back(EntityEvent::InputUnsettled {
                         index: index as u16,
@@ -2047,7 +2098,9 @@ impl Entity {
                 if !same {
                     let settled = matches!(input.probe, Some(Probe::Settled(_)));
                     let before = input.binding.replace(binding);
+                    input.bound_stream = None;
                     input.probe = Some(Probe::Due(now));
+                    input.unanswered = false;
                     if settled {
                         self.events.push_back(EntityEvent::InputUnsettled { index });
                     }
@@ -2069,7 +2122,9 @@ impl Entity {
                 let input = &mut self.inputs[usize::from(index)];
                 if let Some(before) = input.binding.take() {
                     let settled = matches!(input.probe, Some(Probe::Settled(_)));
+                    input.bound_stream = None;
                     input.probe = None;
+                    input.unanswered = false;
                     if settled {
                         self.events.push_back(EntityEvent::InputUnsettled { index });
                     }
@@ -2139,12 +2194,15 @@ impl Entity {
                 destination: response.stream_dest_mac,
                 vlan_id: response.stream_vlan_id,
             };
+            input.bound_stream = Some(stream.stream_id);
             input.probe = Some(Probe::Settled(stream));
+            input.unanswered = false;
             self.events
                 .push_back(EntityEvent::InputSettled { index, stream });
             self.notify_stream_info(DescriptorType::STREAM_INPUT, index);
         } else {
             input.probe = Some(Probe::Due(now + PROBE_RETRY));
+            input.unanswered = true;
         }
     }
 
@@ -2178,6 +2236,7 @@ impl Entity {
                 Probe::Waiting { until, .. } if until <= now => {
                     self.inputs[index].probe_status = AcmpStatus::LISTENER_TALKER_TIMEOUT;
                     self.inputs[index].probe = Some(Probe::Due(now + PROBE_RETRY));
+                    self.inputs[index].unanswered = true;
                 }
                 _ => {}
             }

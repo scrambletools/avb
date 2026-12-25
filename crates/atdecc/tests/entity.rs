@@ -508,6 +508,45 @@ fn a_restored_binding_probes_the_talker_again() {
         Some((STREAM, DESTINATION))
     );
     assert_eq!(network.listener.input_binding(0), Some(binding));
+    assert_eq!(network.listener.bound_stream(0), Some(STREAM));
+}
+
+/// A listener started again takes its stream from its talker's declaration, where the talker answers no probe.
+#[test]
+fn a_restored_binding_settles_on_its_declared_stream() {
+    let mut now = Network::new().now;
+    let mut listener = Entity::new(model(LISTENER, "Listener", false), &[]);
+    listener.start(now);
+    let binding = atdecc::entity::InputBinding {
+        talker: TALKER,
+        talker_unique_id: 0,
+        controller: EntityId(0),
+        flags: atdecc::AcmpFlags::empty(),
+    };
+    let declared = atdecc::entity::ProbedStream {
+        stream_id: STREAM,
+        destination: DESTINATION,
+        vlan_id: 2,
+    };
+    listener.restore_bound_stream(0, STREAM);
+    assert_eq!(listener.bound_stream(0), None, "not bound yet");
+    listener.restore_binding(now, 0, binding);
+    listener.restore_bound_stream(0, STREAM);
+    assert_eq!(listener.bound_stream(0), Some(STREAM));
+    // The talker has its turn to answer first.
+    listener.handle_timeout(now);
+    assert!(!listener.settle_input(0, declared));
+    now += Duration::from_millis(250);
+    listener.handle_timeout(now);
+    assert_eq!(listener.awaited_stream(0), Some(STREAM));
+    let other = atdecc::entity::ProbedStream {
+        stream_id: atdecc::StreamId(STREAM.0 + 1),
+        ..declared
+    };
+    assert!(!listener.settle_input(0, other));
+    assert!(listener.settle_input(0, declared));
+    assert_eq!(listener.input_stream(0), Some(declared));
+    assert_eq!(listener.awaited_stream(0), None);
 }
 
 #[test]

@@ -253,16 +253,21 @@ pub struct TalkerDeclaration {
     pub event: Event,
 }
 
-/// Octets each frame takes on the wire beyond its payload: preamble and
-/// start of frame, header with a VLAN tag, frame check and interframe gap.
-const FRAME_OVERHEAD: u64 = 8 + 18 + 4 + 12;
+/// The octets a frame carrying `max_frame_size` octets counts for in a stream's bandwidth (AVB Core 3.4): at least a minimum tagged frame, one more for a media clock running fast, then preamble and gap.
+pub fn wire_octets(max_frame_size: u16) -> u64 {
+    const HEADER: u64 = 18 + 4;
+    const LEAST: u64 = 68;
+    const MEDIA_CLOCK: u64 = 1;
+    const PREAMBLE_AND_GAP: u64 = 8 + 12;
+    (u64::from(max_frame_size) + HEADER).max(LEAST) + MEDIA_CLOCK + PREAMBLE_AND_GAP
+}
 
 impl TalkerDeclaration {
     /// The bandwidth the stream takes in bits per second, at
     /// `intervals_per_second` class measurement intervals: 8000 for class
     /// A, 4000 for class B, 2000 for class C by default ([`intervals`]).
     pub fn bandwidth(&self, intervals_per_second: u32) -> u64 {
-        (u64::from(self.max_frame_size) + FRAME_OVERHEAD)
+        wire_octets(self.max_frame_size)
             * 8
             * u64::from(self.max_interval_frames)
             * u64::from(intervals_per_second)
@@ -595,7 +600,15 @@ mod tests {
         assert_eq!(second.event, Event::Lv);
         assert!(!second.event.declares());
         // 224 octets of payload, one frame each 125 us.
-        assert_eq!(first.bandwidth(8000), (224 + 42) * 8 * 8000);
+        assert_eq!(first.bandwidth(8000), (224 + 43) * 8 * 8000);
+        // AVB Core 3.4's table, for AAF of 8 channels in class A; then a frame under the least size.
+        let sized = |max_frame_size| TalkerDeclaration {
+            max_frame_size,
+            max_interval_frames: 1,
+            ..first
+        };
+        assert_eq!(sized(24 * 8 + 24).bandwidth(8000), (1536 * 8 + 4288) * 1000);
+        assert_eq!(sized(28).bandwidth(8000), (68 + 21) * 8 * 8000);
     }
 
     #[test]

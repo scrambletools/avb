@@ -6,8 +6,9 @@ use alloc::vec::Vec;
 /// The version every MRPDU carries (10.8.1.2).
 pub const PROTOCOL_VERSION: u8 = 0;
 
-/// The VectorHeader's LeaveAllEvent, in place (10.8.2.6).
+/// The VectorHeader's LeaveAllEvent, in place (10.8.2.6): set, or none; its other values are undefined.
 const LEAVE_ALL: u16 = 0x2000;
+const LEAVE_ALL_EVENT: u16 = 0xe000;
 const NUMBER_OF_VALUES: u16 = 0x1fff;
 
 /// An attribute event (10.8.2.10).
@@ -112,7 +113,15 @@ pub fn decode(pdu: &[u8], format: &Format) -> Decoded {
             (after, &[][..])
         };
         let length = usize::from(*attribute_length);
-        let known = (format.first_value_length)(*attribute_type) == Some(length);
+        let expected = (format.first_value_length)(*attribute_type);
+        if expected.is_some_and(|expected| expected != length) {
+            break;
+        }
+        let known = expected.is_some();
+        if !known && format.list_length {
+            rest = next;
+            continue;
+        }
         let four = (format.four_packed)(*attribute_type);
         let used = vectors(
             list,
@@ -147,8 +156,7 @@ pub fn decode(pdu: &[u8], format: &Format) -> Decoded {
         rest = match used {
             ListEnd::Invalid => break,
             ListEnd::At(used) if !format.list_length => &list[used..],
-            ListEnd::Short if !format.list_length => break,
-            ListEnd::At(_) | ListEnd::Short => next,
+            ListEnd::At(_) => next,
         };
     }
     decoded
@@ -162,9 +170,7 @@ const THREE_PACKED_END: u8 = 216;
 enum ListEnd {
     /// At its EndMark, or where its octets did, after this many octets.
     At(usize),
-    /// Inside a vector, its octets run out.
-    Short,
-    /// At a ThreePackedEvent no three events make, which ends the MRPDU (AVB Core CORE-11).
+    /// At an invalid field, which ends the MRPDU (AVB Core CORE-11): a vector past the list's end, an undefined LeaveAllEvent, or a ThreePackedEvent no three events make.
     Invalid,
 }
 
@@ -182,12 +188,15 @@ fn vectors(
             return if list.is_empty() {
                 ListEnd::At(total)
             } else {
-                ListEnd::Short
+                ListEnd::Invalid
             };
         };
         let header = u16::from_be_bytes([*high, *low]);
         if header == 0 {
             return ListEnd::At(total - rest.len());
+        }
+        if header & LEAVE_ALL_EVENT & !LEAVE_ALL != 0 {
+            return ListEnd::Invalid;
         }
         let count = header & NUMBER_OF_VALUES;
         let threes = usize::from(count).div_ceil(3);
@@ -198,7 +207,7 @@ fn vectors(
         };
         let size = length + threes + fours;
         if rest.len() < size {
-            return ListEnd::Short;
+            return ListEnd::Invalid;
         }
         let (first, packed) = rest[..size].split_at(length);
         let (events, four_events) = packed.split_at(threes);
@@ -499,6 +508,30 @@ mod tests {
         let pdu =
             listeners_then_a_talker(&[listener_vector(1, 36, 0x80), listener_vector(3, 36, 0x80)]);
         assert_eq!(decode(&pdu, &msrp::FORMAT).values.len(), 3);
+    }
+
+    #[test]
+    fn an_invalid_field_ends_the_mrpdu() {
+        let valid = listeners_then_a_talker(&[listener_vector(1, 36, 0x80)]);
+        assert_eq!(decode(&valid, &msrp::FORMAT).values.len(), 2);
+        // The talker's message after each of these is discarded too.
+        let mut long_vector = valid.clone();
+        long_vector[6] = 9;
+        let mut wrong_length = valid.clone();
+        wrong_length[2] = 7;
+        let mut leave_all_event = valid;
+        leave_all_event[5] = 0x40;
+        for pdu in [long_vector, wrong_length, leave_all_event] {
+            assert_eq!(decode(&pdu, &msrp::FORMAT), Decoded::default(), "{pdu:?}");
+        }
+    }
+
+    /// A type the application doesn't know is skipped, as a later version may add one.
+    #[test]
+    fn an_unknown_attribute_type_is_skipped() {
+        let mut pdu = listeners_then_a_talker(&[listener_vector(1, 36, 0x80)]);
+        pdu[1] = 9;
+        assert_eq!(decode(&pdu, &msrp::FORMAT).values.len(), 1);
     }
 
     /// MVRP has no AttributeListLength: an invalid vector ends it too.

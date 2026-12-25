@@ -248,13 +248,14 @@ impl StreamFormat {
 
     /// The bandwidth the stream takes on an Ethernet link in bits per
     /// second, frames counted with their preamble, VLAN tag, frame check
-    /// and gap: AAF and AM824 sent 8000 times a second as class A sends
+    /// and gap, as AVB Core 3.4 has it: AAF and AM824 sent 8000 times a second as class A sends
     /// them, CRF as often as its timestamps fill a frame. `None` for a
     /// format whose frame size is not known.
     pub fn wire_bandwidth(self) -> Option<u64> {
-        // Preamble and start of frame, header with a VLAN tag, frame check
-        // and interframe gap.
-        const OVERHEAD: u64 = 8 + 18 + 4 + 12;
+        // Header with a VLAN tag and frame check; the least such frame; then an octet for a media clock running fast, preamble and gap.
+        const HEADER: u64 = 18 + 4;
+        const LEAST: u64 = 68;
+        const BEYOND: u64 = 1 + 8 + 12;
         const AVTP_HEADER: u64 = 24;
         let (payload, frames_per_second) = match self.kind() {
             FormatKind::Aaf(aaf) => {
@@ -290,7 +291,7 @@ impl StreamFormat {
             }
             _ => return None,
         };
-        Some((payload + OVERHEAD) * 8 * frames_per_second)
+        Some(((payload + HEADER).max(LEAST) + BEYOND) * 8 * frames_per_second)
     }
 
     /// Whether two audio formats pack samples alike but for their rate:
@@ -761,17 +762,17 @@ mod tests {
         // of payload 8000 times a second.
         assert_eq!(
             StreamFormat(0x0205_0220_0200_6000).wire_bandwidth(),
-            Some((216 + 42) * 8 * 8000)
+            Some((216 + 43) * 8 * 8000)
         );
         // AM824 48 kHz, 8 channels: 6 data blocks of 8 quadlets.
         assert_eq!(
             StreamFormat(0x00a0_0208_4000_0800).wire_bandwidth(),
-            Some((24 + 8 + 192 + 42) * 8 * 8000)
+            Some((24 + 8 + 192 + 43) * 8 * 8000)
         );
-        // CRF 48 kHz, one timestamp each 96 samples: 500 frames a second.
+        // CRF 48 kHz, one timestamp each 96 samples: 500 frames a second, each of the least size.
         assert_eq!(
             StreamFormat(0x0410_6001_0000_bb80).wire_bandwidth(),
-            Some((28 + 42) * 8 * 500)
+            Some((68 + 21) * 8 * 500)
         );
         assert_eq!(StreamFormat(0x8000_0000_0000_0000).wire_bandwidth(), None);
     }

@@ -135,7 +135,8 @@ impl Header {
         if header[0] != SUBTYPE || header[1] & 0x80 == 0 || header[22] & 0xc0 != 0x40 {
             return None;
         }
-        if header[28] & 0x3f != FMT {
+        // FDF's EVT says AM824 (IEC 61883-6, 10.1).
+        if header[28] & 0x3f != FMT || header[29] & 0xf0 != 0 {
             return None;
         }
         let length = usize::from(u16::from_be_bytes([header[20], header[21]]));
@@ -158,9 +159,11 @@ impl Header {
         ))
     }
 
-    /// Whether the frame carries what `layout` describes.
+    /// Whether the frame carries what `layout` describes, in whole data blocks; the stream format doesn't say how many.
     pub fn matches(&self, layout: &Layout) -> bool {
-        self.sfc == layout.sfc && u16::from(self.dbs) == layout.channels
+        self.sfc == layout.sfc
+            && u16::from(self.dbs) == layout.channels
+            && usize::from(self.data_length).is_multiple_of(usize::from(layout.channels) * 4)
     }
 }
 
@@ -263,6 +266,35 @@ mod tests {
         for (sent, received) in samples.iter().zip(&back) {
             assert!((sent - received).abs() < 1e-6, "{sent} {received}");
         }
+    }
+
+    /// Part of a data block, or IEC 61883-6 data other than AM824, is another format's.
+    #[test]
+    fn partial_blocks_and_other_data_are_left_out() {
+        let layout = Layout::of(AM824_48K_8CH).unwrap();
+        let header = Header {
+            sequence: 0,
+            stream_id: 1,
+            timestamp: None,
+            media_reset: false,
+            dbs: 8,
+            sfc: layout.sfc,
+            dbc: 0,
+            data_length: 192,
+        };
+        assert!(header.matches(&layout));
+        let partial = Header {
+            data_length: 180,
+            ..header
+        };
+        assert!(!partial.matches(&layout));
+        let mut first = [0; HEADER_LEN + CIP_LEN];
+        header.encode(&mut first);
+        let mut pdu = vec![0; layout.pdu_length()];
+        pdu[..first.len()].copy_from_slice(&first);
+        assert!(Header::decode(&pdu).is_some());
+        pdu[29] |= 0x10;
+        assert!(Header::decode(&pdu).is_none());
     }
 
     #[test]

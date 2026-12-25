@@ -143,11 +143,13 @@ impl Header {
         ))
     }
 
-    /// Whether the frame carries what `layout` describes.
+    /// Whether the frame carries what `layout` describes: as many samples, of no more bits (1722-2016 7.3.4).
     pub fn matches(&self, layout: &Layout) -> bool {
         self.nsr == layout.nsr
             && self.sample_format == layout.sample_format
             && self.channels == layout.channels
+            && self.bit_depth <= layout.bit_depth
+            && usize::from(self.data_length) == layout.data_length()
     }
 }
 
@@ -309,6 +311,40 @@ mod tests {
         for (sent, received) in samples.iter().zip(&back) {
             assert!((sent - received).abs() < 1e-6, "{sent} {received}");
         }
+    }
+
+    /// Frames of other samples than the format's are another format's.
+    #[test]
+    fn a_frame_of_another_size_or_depth_does_not_match() {
+        let mut layout = Layout::of(AAF_48K_8CH_32).unwrap();
+        layout.bit_depth = 24;
+        let header = Header {
+            sequence: 0,
+            stream_id: 1,
+            timestamp: None,
+            media_reset: false,
+            nsr: layout.nsr,
+            sample_format: layout.sample_format,
+            bit_depth: 24,
+            channels: 8,
+            data_length: 192,
+        };
+        assert!(header.matches(&layout));
+        let fewer_bits = Header {
+            bit_depth: 20,
+            ..header
+        };
+        assert!(fewer_bits.matches(&layout));
+        let more_bits = Header {
+            bit_depth: 32,
+            ..header
+        };
+        assert!(!more_bits.matches(&layout));
+        let class_b = Header {
+            data_length: 384,
+            ..header
+        };
+        assert!(!class_b.matches(&layout));
     }
 
     /// Words pass a 32-bit format exactly, every bit, and a 24 or 16-bit
