@@ -47,6 +47,7 @@ pub mod media_clock;
 pub mod model;
 pub mod mvu;
 pub mod pdu;
+pub mod profiles;
 pub mod stream_format;
 pub mod time;
 pub mod wireless;

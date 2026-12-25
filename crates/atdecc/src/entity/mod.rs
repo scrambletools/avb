@@ -35,6 +35,7 @@ use crate::lite::{LiteCommandType, LiteConfigFlags, LiteFlags, LiteStatus, STATU
 use crate::log::{LOG_ADDRESS, LogRing};
 use crate::mvu::{MVU_PROTOCOL_ID, MilanFeatures, MvuCommandType, MvuStatus};
 use crate::pdu::{self, Pdu};
+use crate::profiles::{self, PROFILES_PROTOCOL_ID, Profile};
 use crate::stream_format::StreamFormat;
 use crate::time::Instant;
 
@@ -330,6 +331,8 @@ pub struct Entity {
     acmp_sequence: u16,
     /// What GET_LITE_STATUS answers, for an entity that supports AVB Lite.
     lite: Option<LiteStatus>,
+    /// What GET_PROFILES lists.
+    profiles: Vec<Profile>,
     outputs: Vec<Output>,
     inputs: Vec<Input>,
     /// The clock domain's counters: how often it locked and unlocked.
@@ -422,6 +425,7 @@ impl Entity {
             aem_sequence: 0,
             acmp_sequence: 0,
             lite: None,
+            profiles: Vec::new(),
             outputs,
             inputs,
             clock_counters: [0; 32],
@@ -1146,6 +1150,16 @@ impl Entity {
 
     pub fn input_binding(&self, index: u16) -> Option<InputBinding> {
         self.inputs.get(usize::from(index))?.binding
+    }
+
+    /// Sets the tsLAN profiles GET_PROFILES lists, none unless set. An
+    /// entity lists a profile only if it meets every mandatory requirement
+    /// of it for the roles flagged, and the list does not change while the
+    /// device runs, so set it before `start` (AVB Core profile, 5.5).
+    pub fn set_profiles(&mut self, mut profiles: Vec<Profile>) {
+        profiles.sort_by_key(|profile| profile.number);
+        profiles.dedup_by_key(|profile| profile.number);
+        self.profiles = profiles;
     }
 
     /// What GET_LITE_STATUS answers now, for an entity that supports AVB
@@ -3531,6 +3545,8 @@ impl Entity {
             } else {
                 data.extend_from_slice(&command.payload[2..]);
             }
+        } else if command.protocol_id == PROFILES_PROTOCOL_ID {
+            (status, data) = profiles::answer(command.payload, &self.profiles);
         } else if let Some((answer_status, answer)) = self.answer_call(now, source, command) {
             status = answer_status;
             data = answer;

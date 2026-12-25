@@ -738,6 +738,65 @@ fn a_controller_sets_an_entitys_lite_config() {
 }
 
 #[test]
+fn an_entity_lists_the_profiles_it_follows() {
+    use atdecc::aecp::VendorUniquePdu;
+    use atdecc::profiles::{
+        Profile, ProfileFlags, ProfileNumber, ProfilesResponse, encode_get_profiles,
+    };
+
+    let controller = MacAddress([0x02, 0, 0, 0, 0, 1]);
+    let mut command = [0; 64];
+    let length =
+        encode_get_profiles(TALKER, EntityId(0x0200_00ff_fe00_0001), 9, &mut command).unwrap();
+    let command = &command[..length];
+    // Its payload is the last six octets: the command and the descriptor.
+    let payload_at = length - 6;
+    let ask = |talker: &mut Entity, command: &[u8]| {
+        talker.handle_frame(Instant::ZERO, controller, command);
+        let (to, response) = talker.poll_transmit().expect("an answer");
+        assert_eq!(to, controller);
+        response
+    };
+
+    // Told of none, it answers with an empty list.
+    let mut talker = Entity::new(model(TALKER, "Talker", true), &[(STREAM, DESTINATION)]);
+    let response = ask(&mut talker, command);
+    let response = VendorUniquePdu::decode(&response).unwrap();
+    assert_eq!(response.header.status, 0);
+    assert_eq!(response.header.sequence_id, 9);
+    assert_eq!(response.payload, [0, 0, 0, 0, 0, 0, 1, 4, 0, 0]);
+
+    // Each profile once, in the order of their numbers.
+    let profile = |number| Profile {
+        number,
+        version_major: 1,
+        version_minor: 0,
+        flags: ProfileFlags::TALKER.union(ProfileFlags::DRAFT),
+    };
+    let core = profile(ProfileNumber::AVB_CORE);
+    let audio = profile(ProfileNumber::BASIC_AUDIO);
+    talker.set_profiles(vec![audio, core, audio]);
+    let response = ask(&mut talker, command);
+    let response = VendorUniquePdu::decode(&response).unwrap();
+    assert_eq!(
+        response.payload,
+        [0, 0, 0, 0, 0, 0, 1, 4, 2, 0, 1, 1, 0, 0x81, 4, 1, 0, 0x81]
+    );
+    let listed = ProfilesResponse::from_pdu(&response).unwrap();
+    assert_eq!(listed.profiles().collect::<Vec<_>>(), [core, audio]);
+
+    // Another descriptor, another command.
+    for (at, value, status) in [(3, 5, 2), (5, 1, 2), (1, 1, 1)] {
+        let mut other = command.to_vec();
+        other[payload_at + at] = value;
+        let response = ask(&mut talker, &other);
+        let response = VendorUniquePdu::decode(&response).unwrap();
+        assert_eq!(response.header.status, status);
+        assert_eq!(response.payload, &other[payload_at..]);
+    }
+}
+
+#[test]
 fn the_sampling_rate_and_stream_formats_move_together() {
     use atdecc::descriptor::SamplingRate;
 
