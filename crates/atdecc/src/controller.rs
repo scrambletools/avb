@@ -2027,6 +2027,7 @@ impl Controller {
                 self.events
                     .push_back(Event::CommandFinished(command, outcome));
             }
+            self.check_complete(addressed);
         }
         // Responses to every controller's commands tell the listener's
         // bindings, so changes made elsewhere show too.

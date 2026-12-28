@@ -3040,6 +3040,56 @@ fn another_controllers_responses_here_update_the_model() {
     assert!(transmits(&mut controller).is_empty());
 }
 
+/// Another controller here asking about a stream while this one reads the
+/// entity, at any point, does not keep it from being read.
+#[test]
+fn anothers_question_does_not_hold_up_reading() {
+    let mut info = vec![0u8; 48];
+    put(&mut info, 0, DescriptorType::STREAM_OUTPUT.0);
+    info[4..8].copy_from_slice(&StreamInfoFlags::STREAM_FORMAT_VALID.0.to_be_bytes());
+    let overheard = overheard_response(AemCommandType::GET_STREAM_INFO, AemStatus::SUCCESS, &info);
+    let cached = enumerated().0.static_model(TALKER).unwrap();
+    let mut stuck = Vec::new();
+    for known in [false, true] {
+        for moment in 0..60 {
+            let mut entity = FakeEntity::new();
+            let mut controller = controller();
+            if known {
+                controller.remember_model(cached.clone());
+            }
+            controller.handle_adpdu(at(0), TALKER_MAC, &aem_available(1));
+            controller.pump(at(0));
+            let mut answered = 0;
+            loop {
+                let frames = transmits(&mut controller);
+                if frames.is_empty() {
+                    break;
+                }
+                for (_, frame) in frames {
+                    if answered == moment {
+                        controller
+                            .handle_frame(at(0), TALKER_MAC, &overheard)
+                            .unwrap();
+                    }
+                    answered += 1;
+                    if let Some(response) = entity.respond(&frame) {
+                        controller
+                            .handle_frame(at(0), TALKER_MAC, &response)
+                            .unwrap();
+                    }
+                }
+            }
+            if controller.model(TALKER).unwrap().state != EnumerationState::Complete {
+                stuck.push((known, moment, answered));
+            }
+        }
+    }
+    assert!(
+        stuck.is_empty(),
+        "never read (cached, moment, answered): {stuck:?}"
+    );
+}
+
 #[test]
 fn refreshing_asks_an_entity_again() {
     let (mut controller, mut entity) = enumerated();
