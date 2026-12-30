@@ -25,12 +25,13 @@ use crate::aecp::{
 use crate::aem::{
     self, Addressing, AsPath, AudioMap, AudioMapping, AudioMappings, AvbInfo, Counters,
     DynamicQuery, MappingChange, MaxTransitTime, ReadDescriptorResponse, SetClockSource, SetName,
-    SetSamplingRate, SetStreamFormat, StreamInfo, StreamInfoFlags,
+    SetSamplingRate, SetStreamFormat, SetVideoFormat, StreamInfo, StreamInfoFlags, VideoMap,
 };
 use crate::cache::{CachedModel, ModelKey};
 use crate::descriptor::{
     AudioUnitDescriptor, ConfigurationDescriptor, DescriptorType, EntityDescriptor,
     LocaleDescriptor, MemoryObjectDescriptor, MemoryObjectType, SamplingRate, StreamPortDescriptor,
+    VideoUnitDescriptor,
 };
 use crate::error::{DecodeError, EncodeError};
 use crate::id::{EntityId, EntityModelId};
@@ -54,9 +55,9 @@ const CVU_LIFETIME: Duration = Duration::from_secs(30);
 /// could mean.
 const MAX_DESCRIPTORS: usize = 4096;
 
-/// Top level descriptors read from each configuration; STREAM_PORT,
-/// AUDIO_CLUSTER, AUDIO_MAP and STRINGS are read as children of these.
-const READ_TYPES: [DescriptorType; 11] = [
+/// Top level descriptors read from each configuration; STREAM_PORT, the
+/// clusters and maps and STRINGS are read as children of these.
+const READ_TYPES: [DescriptorType; 12] = [
     DescriptorType::AUDIO_UNIT,
     DescriptorType::STREAM_INPUT,
     DescriptorType::STREAM_OUTPUT,
@@ -68,26 +69,30 @@ const READ_TYPES: [DescriptorType; 11] = [
     DescriptorType::LOCALE,
     DescriptorType::CONTROL,
     DescriptorType::CLOCK_DOMAIN,
+    DescriptorType::VIDEO_UNIT,
 ];
 
 /// Descriptors whose every field stays the same for entities of a model,
 /// which a cached model can stand in for without asking again.
-const STATIC_TYPES: [DescriptorType; 5] = [
+const STATIC_TYPES: [DescriptorType; 6] = [
     DescriptorType::STRINGS,
     DescriptorType::LOCALE,
     DescriptorType::AUDIO_MAP,
+    DescriptorType::VIDEO_MAP,
     DescriptorType::STREAM_PORT_INPUT,
     DescriptorType::STREAM_PORT_OUTPUT,
 ];
 
 /// Descriptors holding what differs between entities of a model, such as
-/// an interface's MAC address and clock identity or a clock source's
-/// identifier; always read from the entity.
-const OWN_TYPES: [DescriptorType; 4] = [
+/// an interface's MAC address and clock identity, a clock source's
+/// identifier or the picture size and rate of a video cluster; always read
+/// from the entity.
+const OWN_TYPES: [DescriptorType; 5] = [
     DescriptorType::ENTITY,
     DescriptorType::CONFIGURATION,
     DescriptorType::AVB_INTERFACE,
     DescriptorType::CLOCK_SOURCE,
+    DescriptorType::VIDEO_CLUSTER,
 ];
 
 /// Unanswered AVB Wireless status queries before an entity is taken not
@@ -371,6 +376,10 @@ enum Request {
         start: bool,
         command: CommandId,
     },
+    SetVideoFormat {
+        set: SetVideoFormat,
+        command: CommandId,
+    },
     SetSamplingRate {
         set: SetSamplingRate,
         command: CommandId,
@@ -394,6 +403,10 @@ enum Request {
         descriptor_type: DescriptorType,
         index: u16,
         map_index: u16,
+    },
+    GetVideoMap {
+        descriptor_type: DescriptorType,
+        index: u16,
     },
     /// ADD_AUDIO_MAPPINGS or REMOVE_AUDIO_MAPPINGS on a stream port; the
     /// mappings wait in the controller's `mapping_changes`.
@@ -556,6 +569,7 @@ impl Request {
             | Request::SetName { command, .. }
             | Request::SetStreamFormat { command, .. }
             | Request::Streaming { command, .. }
+            | Request::SetVideoFormat { command, .. }
             | Request::SetSamplingRate { command, .. }
             | Request::SetClockSource { command, .. }
             | Request::SetConfiguration { command, .. }
@@ -1628,6 +1642,24 @@ impl Controller {
                     self.store_audio_map(entity_id, &map);
                 }
             }
+            Request::GetVideoMap {
+                descriptor_type,
+                index,
+            } => {
+                if let Ok(map) = VideoMap::decode(aem.payload)
+                    && aem.status().is_success()
+                    && (map.descriptor_type, map.index) == (descriptor_type, index)
+                    && let Some(stream) = map.stream_index
+                    && let Some(model) = self.models.get_mut(&entity_id)
+                    && model.set_video_stream(
+                        descriptor_type == DescriptorType::STREAM_PORT_INPUT,
+                        index,
+                        stream,
+                    )
+                {
+                    self.events.push_back(Event::EntityModelChanged(entity_id));
+                }
+            }
             Request::ChangeMappings {
                 change,
                 descriptor_type,
@@ -1669,6 +1701,7 @@ impl Controller {
             }
             Request::SetName { command, .. }
             | Request::SetStreamFormat { command, .. }
+            | Request::SetVideoFormat { command, .. }
             | Request::SetSamplingRate { command, .. }
             | Request::SetClockSource { command, .. } => {
                 if aem.status().is_success() {
@@ -1781,6 +1814,10 @@ impl Controller {
                 SetStreamFormat::decode(payload).is_ok_and(|set| model.apply_stream_format(&set)),
                 (set.descriptor_type, set.index),
             ),
+            Request::SetVideoFormat { set, .. } => (
+                SetVideoFormat::decode(payload).is_ok_and(|set| model.apply_video_format(&set)),
+                (DescriptorType::VIDEO_CLUSTER, set.cluster),
+            ),
             Request::SetSamplingRate { set, .. } => (
                 SetSamplingRate::decode(payload).is_ok_and(|set| model.apply_sampling_rate(&set)),
                 (set.descriptor_type, set.index),
@@ -1821,12 +1858,44 @@ impl Controller {
                 },
             );
         }
+        if matches!(
+            request,
+            Request::SetStreamFormat { .. } | Request::SetVideoFormat { .. }
+        ) {
+            self.queue_video_reads(entity_id, target);
+        }
         // Mappings to channels a stream no longer has may be dropped.
         if matches!(
             request,
             Request::SetStreamFormat { .. } | Request::SetSamplingRate { .. }
         ) {
             self.queue_audio_map_reads(entity_id);
+        }
+    }
+
+    /// Reads a video stream and its clusters again: codecs can share one size, and rates follow it.
+    fn queue_video_reads(&mut self, entity_id: EntityId, target: (DescriptorType, u16)) {
+        let Some(model) = self.models.get(&entity_id) else {
+            return;
+        };
+        let mut reads = Vec::new();
+        for input in [true, false] {
+            for stream in model.streams(input) {
+                let clusters: Vec<(DescriptorType, u16)> = model
+                    .video_clusters(input, stream.index)
+                    .map(|cluster| (DescriptorType::VIDEO_CLUSTER, cluster.index))
+                    .collect();
+                let of = (stream.descriptor_type, stream.index);
+                if of == target {
+                    reads.extend(clusters);
+                } else if clusters.contains(&target) {
+                    reads.push(of);
+                    reads.extend(clusters);
+                }
+            }
+        }
+        for (descriptor_type, index) in reads {
+            self.queue_read(entity_id, descriptor_type, index, true);
         }
     }
 
@@ -2203,6 +2272,17 @@ impl Controller {
                                                 .descriptor_counts()
                                                 .eq(configuration.descriptor_counts())
                                         })
+                                        // Caches from before video units were read lack them.
+                                        && configuration.descriptor_counts().all(
+                                            |(descriptor_type, count)| {
+                                                count == 0
+                                                    || !READ_TYPES.contains(&descriptor_type)
+                                                    || cached
+                                                        .descriptors
+                                                        .iter()
+                                                        .any(|(kept, _, _)| *kept == descriptor_type)
+                                            },
+                                        )
                                 });
                             if let Some(cached) = cached {
                                 let cached = cached.clone();
@@ -2241,18 +2321,29 @@ impl Controller {
                         ));
                     }
                 }
+                DescriptorType::VIDEO_UNIT => {
+                    if let Ok(unit) = VideoUnitDescriptor::decode(descriptor) {
+                        follow_ups.push((
+                            DescriptorType::STREAM_PORT_INPUT,
+                            unit.base_stream_input_port,
+                            unit.number_of_stream_input_ports,
+                        ));
+                        follow_ups.push((
+                            DescriptorType::STREAM_PORT_OUTPUT,
+                            unit.base_stream_output_port,
+                            unit.number_of_stream_output_ports,
+                        ));
+                    }
+                }
                 DescriptorType::STREAM_PORT_INPUT | DescriptorType::STREAM_PORT_OUTPUT => {
                     if let Ok(port) = StreamPortDescriptor::decode(descriptor) {
-                        follow_ups.push((
-                            DescriptorType::AUDIO_CLUSTER,
-                            port.base_cluster,
-                            port.number_of_clusters,
-                        ));
-                        follow_ups.push((
-                            DescriptorType::AUDIO_MAP,
-                            port.base_map,
-                            port.number_of_maps,
-                        ));
+                        let (cluster, map) = if model.is_video_port(port.is_input(), port.index) {
+                            (DescriptorType::VIDEO_CLUSTER, DescriptorType::VIDEO_MAP)
+                        } else {
+                            (DescriptorType::AUDIO_CLUSTER, DescriptorType::AUDIO_MAP)
+                        };
+                        follow_ups.push((cluster, port.base_cluster, port.number_of_clusters));
+                        follow_ups.push((map, port.base_map, port.number_of_maps));
                     }
                 }
                 DescriptorType::LOCALE => {
@@ -2536,6 +2627,17 @@ impl Controller {
         if self.config.read_mappings {
             session.queue.extend(audio_map_reads(model));
         }
+        for input in [true, false] {
+            for port in model
+                .video_stream_ports(input)
+                .filter(|port| port.number_of_maps == 0)
+            {
+                session.queue.push_back(Request::GetVideoMap {
+                    descriptor_type: port.descriptor_type,
+                    index: port.index,
+                });
+            }
+        }
         // How the clocks and streams have fared.
         if self.config.read_counters {
             for descriptor_type in [
@@ -2726,6 +2828,12 @@ impl Controller {
             && model.has(descriptor_type, index)
         {
             self.queue_read(entity_id, descriptor_type, index, true);
+            if matches!(
+                aem.command_type,
+                AemCommandType::SET_STREAM_FORMAT | AemCommandType::SET_VIDEO_FORMAT
+            ) {
+                self.queue_video_reads(entity_id, (descriptor_type, index));
+            }
         }
     }
 
@@ -2897,6 +3005,7 @@ impl Controller {
                 start,
                 ..
             } => aem::encode_streaming(addressing, start, descriptor_type, index, &mut out),
+            Request::SetVideoFormat { set, .. } => set.encode(addressing, &mut out),
             Request::SetSamplingRate { set, .. } => set.encode(addressing, &mut out),
             Request::SetClockSource { set, .. } => set.encode(addressing, &mut out),
             Request::SetConfiguration { configuration, .. } => {
@@ -3049,6 +3158,10 @@ impl Controller {
                 index,
                 map_index,
             } => aem::encode_get_audio_map(addressing, descriptor_type, index, map_index, &mut out),
+            Request::GetVideoMap {
+                descriptor_type,
+                index,
+            } => aem::encode_get_video_map(addressing, descriptor_type, index, &mut out),
             Request::ChangeMappings {
                 change,
                 descriptor_type,
@@ -3290,6 +3403,36 @@ impl Controller {
             format,
         };
         let request = Request::SetStreamFormat { set, command };
+        self.queue_command(now, entity_id, command, request);
+        command
+    }
+
+    /// Changes a VIDEO_CLUSTER's picture size (SET_VIDEO_FORMAT).
+    pub fn set_frame_size(
+        &mut self,
+        now: Instant,
+        entity_id: EntityId,
+        cluster: u16,
+        frame_size: (u16, u16),
+    ) -> CommandId {
+        let command = self.next_command();
+        let Some(current) = self
+            .models
+            .get(&entity_id)
+            .and_then(|model| model.video_cluster(cluster))
+        else {
+            self.events
+                .push_back(Event::CommandFinished(command, Outcome::NotPossible));
+            return command;
+        };
+        let set = SetVideoFormat {
+            cluster,
+            format_specific: current.current_format_specific,
+            aspect_ratio: current.current_aspect_ratio,
+            color_space: current.current_color_space,
+            frame_size,
+        };
+        let request = Request::SetVideoFormat { set, command };
         self.queue_command(now, entity_id, command, request);
         command
     }
@@ -4370,6 +4513,7 @@ fn overheard(command_type: AemCommandType) -> bool {
             | AemCommandType::SET_STREAM_INFO
             | AemCommandType::GET_STREAM_INFO
             | AemCommandType::SET_NAME
+            | AemCommandType::SET_VIDEO_FORMAT
             | AemCommandType::SET_SAMPLING_RATE
             | AemCommandType::SET_CLOCK_SOURCE
             | AemCommandType::SET_CONTROL
@@ -4423,6 +4567,7 @@ fn command_type_of(request: Request) -> AemCommandType {
         Request::SetStreamFormat { .. } => AemCommandType::SET_STREAM_FORMAT,
         Request::Streaming { start: true, .. } => AemCommandType::START_STREAMING,
         Request::Streaming { start: false, .. } => AemCommandType::STOP_STREAMING,
+        Request::SetVideoFormat { .. } => AemCommandType::SET_VIDEO_FORMAT,
         Request::SetSamplingRate { .. } => AemCommandType::SET_SAMPLING_RATE,
         Request::SetClockSource { .. } => AemCommandType::SET_CLOCK_SOURCE,
         Request::SetConfiguration { .. } => AemCommandType::SET_CONFIGURATION,
@@ -4438,6 +4583,7 @@ fn command_type_of(request: Request) -> AemCommandType {
         }
         Request::GetDynamicInfo { .. } => AemCommandType::GET_DYNAMIC_INFO,
         Request::GetAudioMap { .. } => AemCommandType::GET_AUDIO_MAP,
+        Request::GetVideoMap { .. } => AemCommandType::GET_VIDEO_MAP,
         Request::ChangeMappings { change, .. } => change.command_type(),
         // Not AEM commands; never match an AEM response.
         Request::GetMilanInfo

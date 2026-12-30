@@ -393,6 +393,43 @@ impl SetSamplingRate {
     }
 }
 
+/// What SET_VIDEO_FORMAT carries for a VIDEO_CLUSTER, and its response (7.4.11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetVideoFormat {
+    pub cluster: u16,
+    pub format_specific: u32,
+    pub aspect_ratio: u16,
+    pub color_space: u16,
+    pub frame_size: (u16, u16),
+}
+
+impl SetVideoFormat {
+    const LEN: usize = 16;
+
+    pub fn decode(payload: &[u8]) -> Result<Self, DecodeError> {
+        truncated(Self::LEN, payload)?;
+        Ok(Self {
+            cluster: read_u16(payload, 2),
+            format_specific: read_u32(payload, 4),
+            aspect_ratio: read_u16(payload, 8),
+            color_space: read_u16(payload, 10),
+            frame_size: (read_u16(payload, 12), read_u16(payload, 14)),
+        })
+    }
+
+    pub fn encode(&self, addressing: Addressing, out: &mut [u8]) -> Result<usize, EncodeError> {
+        let mut payload = [0; Self::LEN];
+        payload[0..2].copy_from_slice(&DescriptorType::VIDEO_CLUSTER.0.to_be_bytes());
+        payload[2..4].copy_from_slice(&self.cluster.to_be_bytes());
+        payload[4..8].copy_from_slice(&self.format_specific.to_be_bytes());
+        payload[8..10].copy_from_slice(&self.aspect_ratio.to_be_bytes());
+        payload[10..12].copy_from_slice(&self.color_space.to_be_bytes());
+        payload[12..14].copy_from_slice(&self.frame_size.0.to_be_bytes());
+        payload[14..16].copy_from_slice(&self.frame_size.1.to_be_bytes());
+        command(addressing, AemCommandType::SET_VIDEO_FORMAT, &payload).encode(out)
+    }
+}
+
 /// What SET_CLOCK_SOURCE carries for a CLOCK_DOMAIN (7.4.23); the
 /// response holds the source it now has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -566,6 +603,41 @@ impl<'a> AudioMap<'a> {
 
     pub fn mappings(&self) -> impl Iterator<Item = AudioMapping> + use<'a> {
         each_mapping(self.mappings)
+    }
+}
+
+pub fn encode_get_video_map(
+    addressing: Addressing,
+    descriptor_type: DescriptorType,
+    index: u16,
+    out: &mut [u8],
+) -> Result<usize, EncodeError> {
+    let mut payload = [0; 8];
+    payload[0..2].copy_from_slice(&descriptor_type.0.to_be_bytes());
+    payload[2..4].copy_from_slice(&index.to_be_bytes());
+    command(addressing, AemCommandType::GET_VIDEO_MAP, &payload).encode(out)
+}
+
+/// A GET_VIDEO_MAP response, down to the stream its first mapping names (7.4.47.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoMap {
+    pub descriptor_type: DescriptorType,
+    pub index: u16,
+    pub stream_index: Option<u16>,
+}
+
+impl VideoMap {
+    pub fn decode(payload: &[u8]) -> Result<Self, DecodeError> {
+        truncated(12, payload)?;
+        let mapped = read_u16(payload, 8) > 0;
+        if mapped {
+            truncated(20, payload)?;
+        }
+        Ok(Self {
+            descriptor_type: DescriptorType(read_u16(payload, 0)),
+            index: read_u16(payload, 2),
+            stream_index: mapped.then(|| read_u16(payload, 12)),
+        })
     }
 }
 

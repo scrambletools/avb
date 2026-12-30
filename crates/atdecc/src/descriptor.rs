@@ -690,6 +690,95 @@ impl<'a> AudioClusterDescriptor<'a> {
     }
 }
 
+/// The VIDEO_UNIT descriptor (Table 7-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoUnitDescriptor {
+    pub index: u16,
+    pub number_of_stream_input_ports: u16,
+    pub base_stream_input_port: u16,
+    pub number_of_stream_output_ports: u16,
+    pub base_stream_output_port: u16,
+}
+
+impl VideoUnitDescriptor {
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        need(bytes, 80)?;
+        Ok(Self {
+            index: read_u16(bytes, 2),
+            number_of_stream_input_ports: read_u16(bytes, 72),
+            base_stream_input_port: read_u16(bytes, 74),
+            number_of_stream_output_ports: read_u16(bytes, 76),
+            base_stream_output_port: read_u16(bytes, 78),
+        })
+    }
+
+    pub fn has_port(&self, input: bool, index: u16) -> bool {
+        let (base, count) = if input {
+            (
+                self.base_stream_input_port,
+                self.number_of_stream_input_ports,
+            )
+        } else {
+            (
+                self.base_stream_output_port,
+                self.number_of_stream_output_ports,
+            )
+        };
+        index.checked_sub(base).is_some_and(|offset| offset < count)
+    }
+}
+
+/// A VIDEO_CLUSTER's `format` (Table 7-30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct VideoClusterFormat(pub u8);
+
+impl VideoClusterFormat {
+    pub const MJPEG: Self = Self(0x04);
+    pub const H264: Self = Self(0x05);
+    pub const RVF: Self = Self(0x08);
+}
+
+/// A VIDEO_CLUSTER descriptor (Table 7-29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoClusterDescriptor<'a> {
+    pub index: u16,
+    pub object_name: &'a str,
+    pub localized_description: LocalizedStringRef,
+    pub format: VideoClusterFormat,
+    pub current_format_specific: u32,
+    pub current_sampling_rate: SamplingRate,
+    pub current_aspect_ratio: u16,
+    pub current_frame_size: (u16, u16),
+    pub current_color_space: u16,
+    frame_sizes: &'a [u8],
+}
+
+impl<'a> VideoClusterDescriptor<'a> {
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, DecodeError> {
+        need(bytes, 133)?;
+        Ok(Self {
+            index: read_u16(bytes, 2),
+            object_name: aem_string(&bytes[4..68]),
+            localized_description: LocalizedStringRef(read_u16(bytes, 68)),
+            format: VideoClusterFormat(bytes[84]),
+            current_format_specific: read_u32(bytes, 85),
+            current_sampling_rate: SamplingRate(read_u32(bytes, 93)),
+            current_aspect_ratio: read_u16(bytes, 101),
+            current_frame_size: (read_u16(bytes, 107), read_u16(bytes, 109)),
+            current_color_space: read_u16(bytes, 115),
+            frame_sizes: array(bytes, read_u16(bytes, 111), read_u16(bytes, 113), 4)?,
+        })
+    }
+
+    pub fn frame_sizes(&self) -> impl Iterator<Item = (u16, u16)> + 'a {
+        self.frame_sizes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|size| (read_u16(size, 0), read_u16(size, 2)))
+    }
+}
+
 /// An AUDIO_MAP descriptor (Table 7-32): mappings fixed by the entity, on
 /// a stream port without dynamic mappings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

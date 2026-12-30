@@ -1473,6 +1473,120 @@ fn a_video_output_is_described_by_its_clusters() {
     );
 }
 
+fn camera() -> Network {
+    use atdecc::entity::{VideoCluster, VideoClusterFormat};
+
+    const H264: StreamFormat = StreamFormat(0x0302_0100_0000_0000);
+    const MJPEG_720P: StreamFormat = StreamFormat(0x0302_0080_0001_a05a);
+    let mut model = model(TALKER, "Camera", true);
+    model.outputs.push(StreamModel {
+        name: "Video".into(),
+        formats: vec![H264, MJPEG_720P],
+        current_format: H264,
+        channels: 0,
+        unit: 0,
+    });
+    let streams = [
+        (STREAM, DESTINATION),
+        (StreamId(2), MacAddress([0x91, 0xe0, 0xf0, 0, 0, 2])),
+    ];
+    let mut talker = Entity::new(model, &streams);
+    let cluster = |format, sizes| VideoCluster::new(format, sizes, vec![30], 40_000_000);
+    talker.set_video_clusters(
+        false,
+        1,
+        vec![
+            cluster(VideoClusterFormat::MJPEG, vec![(1280, 720)]),
+            cluster(VideoClusterFormat::H264, vec![(1920, 1080), (1280, 720)]),
+        ],
+    );
+    talker.start(Instant::ZERO);
+    Network {
+        talker,
+        ..Network::new()
+    }
+}
+
+#[test]
+fn a_controller_sets_an_h264_picture_size() {
+    let mut network = camera();
+    network.run(3000);
+    let model = network.controller.model(TALKER).unwrap();
+    assert_eq!(
+        (model.state, model.failed_reads),
+        (EnumerationState::Complete, 0)
+    );
+    let audio: Vec<u16> = model.stream_ports(false).map(|port| port.index).collect();
+    let video: Vec<u16> = model
+        .video_stream_ports(false)
+        .map(|port| port.index)
+        .collect();
+    assert_eq!((audio, video), (vec![0], vec![1]));
+    assert!(model.h264_cluster(false, 0).is_none());
+    let cluster = model.h264_cluster(false, 1).unwrap();
+    assert_eq!(cluster.current_frame_size, (1920, 1080));
+    let sizes: Vec<(u16, u16)> = cluster.frame_sizes().collect();
+    assert_eq!(sizes, [(1920, 1080), (1280, 720)]);
+    let index = cluster.index;
+
+    let set = |network: &mut Network, cluster, size| {
+        let now = network.now;
+        let command = network
+            .controller
+            .set_frame_size(now, TALKER, cluster, size);
+        network.run(100);
+        let outcome = network
+            .controller_events
+            .iter()
+            .find_map(|event| match event {
+                Event::CommandFinished(finished, outcome) if *finished == command => Some(*outcome),
+                _ => None,
+            });
+        let shown = network
+            .controller
+            .model(TALKER)
+            .and_then(|model| model.h264_cluster(false, 1))
+            .map(|cluster| cluster.current_frame_size);
+        (outcome, shown)
+    };
+    assert_eq!(
+        set(&mut network, index, (1280, 720)),
+        (Some(Outcome::Done), Some((1280, 720)))
+    );
+    let change = network.talker.take_video_change().unwrap();
+    assert_eq!((change.stream, change.size), (1, (1280, 720)));
+    assert_eq!(
+        set(&mut network, index, (640, 480)),
+        (
+            Some(Outcome::Refused(Refusal::Aem(AemStatus::BAD_ARGUMENTS))),
+            Some((1280, 720))
+        )
+    );
+    assert_eq!(
+        set(&mut network, 9, (1280, 720)).0,
+        Some(Outcome::NotPossible)
+    );
+}
+
+#[test]
+fn a_model_kept_without_its_video_clusters_is_read_in_full() {
+    let mut network = camera();
+    network.run(3000);
+    let full = network.controller.static_model(TALKER).unwrap();
+    let mut without = full.clone();
+    without
+        .descriptors
+        .retain(|(descriptor_type, _, _)| *descriptor_type != DescriptorType::VIDEO_UNIT);
+    for (kept, from_cache) in [(full, true), (without, false)] {
+        let mut network = camera();
+        network.controller.remember_model(kept);
+        network.run(3000);
+        let model = network.controller.model(TALKER).unwrap();
+        assert_eq!(model.from_cache, from_cache);
+        assert!(model.h264_cluster(false, 1).is_some());
+    }
+}
+
 /// A video output's max transit time is class B's 50 ms unless set, as it starts, when a controller asks for the default, and when restored as the default (Basic Video §4).
 #[test]
 fn a_video_outputs_default_transit_is_50_ms() {

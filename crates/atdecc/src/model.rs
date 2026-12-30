@@ -12,16 +12,17 @@ use crate::acmp::AcmpFlags;
 use crate::aecp::AemStatus;
 use crate::aem::{
     AsPath, AudioMap, AudioMapping, AudioMappings, AvbInfo, ClockDomainCounters, Counters,
-    MappingChange, SetClockSource, SetName, SetSamplingRate, SetStreamFormat, StreamInfo,
-    StreamInputCounters, StreamOutputCounters,
+    MappingChange, SetClockSource, SetName, SetSamplingRate, SetStreamFormat, SetVideoFormat,
+    StreamInfo, StreamInputCounters, StreamOutputCounters,
 };
+use crate::avtp::read_u16;
 use crate::control::ControlDescriptor;
 use crate::descriptor::{
     AudioClusterDescriptor, AudioMapDescriptor, AudioUnitDescriptor, AvbInterfaceDescriptor,
     ClockDomainDescriptor, ClockSourceDescriptor, ConfigurationDescriptor, DescriptorType,
     EntityDescriptor, LocaleDescriptor, LocalizedStringRef, MemoryObjectDescriptor,
     MemoryObjectType, SamplingRate, StreamDescriptor, StreamPortDescriptor, StringsDescriptor,
-    names,
+    VideoClusterDescriptor, VideoClusterFormat, VideoUnitDescriptor, names,
 };
 use crate::id::{ClockIdentity, EntityId, StreamId};
 use crate::lite::LiteStatus;
@@ -142,6 +143,8 @@ pub struct EntityModel {
     avb_info: BTreeMap<u16, AvbInfo>,
     as_paths: BTreeMap<u16, Vec<ClockIdentity>>,
     counters: BTreeMap<(DescriptorType, u16), Counters>,
+    /// The stream of each video port without a VIDEO_MAP, by (input, port index).
+    video_streams: BTreeMap<(bool, u16), u16>,
     audio_maps: BTreeMap<(DescriptorType, u16), DynamicMap>,
     media_clock_references: BTreeMap<u16, MediaClockReference>,
     tx_states: BTreeMap<u16, TxState>,
@@ -280,6 +283,21 @@ impl EntityModel {
                 136,
                 &set.rate.0.to_be_bytes(),
             )
+    }
+
+    pub(crate) fn apply_video_format(&mut self, set: &SetVideoFormat) -> bool {
+        let (width, height) = set.frame_size;
+        let size = (u32::from(width) << 16) | u32::from(height);
+        self.patch(
+            DescriptorType::VIDEO_CLUSTER,
+            set.cluster,
+            107,
+            &size.to_be_bytes(),
+        )
+    }
+
+    pub(crate) fn set_video_stream(&mut self, input: bool, port: u16, stream: u16) -> bool {
+        self.video_streams.insert((input, port), stream) != Some(stream)
     }
 
     /// Applies what SET_CLOCK_SOURCE set.
@@ -703,9 +721,60 @@ impl EntityModel {
             .filter_map(|(_, bytes)| StreamDescriptor::decode(bytes).ok())
     }
 
-    /// The STREAM_PORT_INPUT descriptors when `input`, else
+    /// The audio units' STREAM_PORT_INPUT descriptors when `input`, else
     /// STREAM_PORT_OUTPUT.
     pub fn stream_ports(&self, input: bool) -> impl Iterator<Item = StreamPortDescriptor> + '_ {
+        self.all_stream_ports(input)
+            .filter(move |port| !self.is_video_port(input, port.index))
+    }
+
+    pub fn video_stream_ports(
+        &self,
+        input: bool,
+    ) -> impl Iterator<Item = StreamPortDescriptor> + '_ {
+        self.all_stream_ports(input)
+            .filter(move |port| self.is_video_port(input, port.index))
+    }
+
+    pub(crate) fn is_video_port(&self, input: bool, index: u16) -> bool {
+        self.descriptors(DescriptorType::VIDEO_UNIT)
+            .filter_map(|(_, bytes)| VideoUnitDescriptor::decode(bytes).ok())
+            .any(|unit| unit.has_port(input, index))
+    }
+
+    fn video_stream_of(&self, input: bool, port: &StreamPortDescriptor) -> Option<u16> {
+        if port.number_of_maps == 0 {
+            return self.video_streams.get(&(input, port.index)).copied();
+        }
+        let map = self.descriptor(DescriptorType::VIDEO_MAP, port.base_map)?;
+        let mapping = usize::from(read_u16(map.get(..8)?, 4));
+        Some(read_u16(map.get(mapping..mapping + 2)?, 0))
+    }
+
+    /// The VIDEO_CLUSTERs of stream input or output `stream`, one per codec.
+    pub fn video_clusters(
+        &self,
+        input: bool,
+        stream: u16,
+    ) -> impl Iterator<Item = VideoClusterDescriptor<'_>> {
+        self.video_stream_ports(input)
+            .filter(move |port| self.video_stream_of(input, port) == Some(stream))
+            .flat_map(|port| {
+                port.base_cluster..port.base_cluster.saturating_add(port.number_of_clusters)
+            })
+            .filter_map(|index| self.video_cluster(index))
+    }
+
+    pub fn video_cluster(&self, index: u16) -> Option<VideoClusterDescriptor<'_>> {
+        VideoClusterDescriptor::decode(self.descriptor(DescriptorType::VIDEO_CLUSTER, index)?).ok()
+    }
+
+    pub fn h264_cluster(&self, input: bool, stream: u16) -> Option<VideoClusterDescriptor<'_>> {
+        self.video_clusters(input, stream)
+            .find(|cluster| cluster.format == VideoClusterFormat::H264)
+    }
+
+    fn all_stream_ports(&self, input: bool) -> impl Iterator<Item = StreamPortDescriptor> + '_ {
         let descriptor_type = if input {
             DescriptorType::STREAM_PORT_INPUT
         } else {

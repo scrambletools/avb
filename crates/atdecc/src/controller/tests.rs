@@ -164,7 +164,7 @@ impl FakeEntity {
             (DescriptorType::STREAM_INPUT, 2),
             (DescriptorType::STREAM_OUTPUT, 1),
             (DescriptorType::LOCALE, 1),
-            (DescriptorType::VIDEO_UNIT, 3),
+            (DescriptorType::SENSOR_UNIT, 3),
             (DescriptorType::AVB_INTERFACE, 1),
             (DescriptorType::CLOCK_DOMAIN, 1),
         ];

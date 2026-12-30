@@ -4,6 +4,8 @@
 
 use alloc::vec::Vec;
 
+pub use crate::descriptor::VideoClusterFormat;
+
 use crate::descriptor::DescriptorType;
 use crate::stream_format::{Cvf, FormatKind, StreamFormat};
 
@@ -27,15 +29,7 @@ pub const YUV420_TRI_VIDEO: u16 = 0x0103;
 /// 4:2:2 packed, raw video's (Basic Video 1.1).
 pub const YUV422_PACKED: u16 = 0x0005;
 
-/// A VIDEO_CLUSTER's `format` (Table 7-30).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct VideoClusterFormat(pub u8);
-
 impl VideoClusterFormat {
-    pub const MJPEG: Self = Self(0x04);
-    pub const H264: Self = Self(0x05);
-    pub const RVF: Self = Self(0x08);
-
     /// The cluster format a stream format is in: MJPEG, H.264 or raw video.
     pub fn of(format: StreamFormat) -> Option<Self> {
         match format.kind() {
