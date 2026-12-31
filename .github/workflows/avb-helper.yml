@@ -29,6 +29,7 @@ jobs:
       - run: cargo clippy -p avb-net -p avb-helper --all-targets --locked -- -D warnings
       - run: cargo test -p avb-net -p avb-helper --locked
       - run: crates/avb-helper/packaging/test.sh "$RUNNER_TEMP/helper"
+      - run: crates/avb-helper/packaging/test-signed.sh "$RUNNER_TEMP/signed"
       - name: The helper's log
         if: failure()
         run: log show --last 10m --style compact --predicate 'process == "avb-helper" OR (eventMessage CONTAINS "avb" AND eventMessage CONTAINS "deny")' | tail -40

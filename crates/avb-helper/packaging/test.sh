@@ -7,20 +7,7 @@ out=$1
 HELPER_FEATURES=any-signature ./build.sh "$out"
 cargo build --locked -p avb-helper --example sandboxed --features any-signature --target-dir "$out/target"
 app=$out/Sandboxed.app
-mkdir -p "$app/Contents/MacOS"
-cp "$out/target/debug/examples/sandboxed" "$app/Contents/MacOS/sandboxed"
-plutil -create xml1 "$app/Contents/Info.plist"
-plutil -insert CFBundleIdentifier -string run.scramble.avb-helper.sandboxed "$app/Contents/Info.plist"
-plutil -insert CFBundleExecutable -string sandboxed "$app/Contents/Info.plist"
-plutil -insert CFBundlePackageType -string APPL "$app/Contents/Info.plist"
-cat >"$out/app.entitlements" <<P
-<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-<key>com.apple.security.app-sandbox</key><true/>
-<key>com.apple.security.application-groups</key><array><string>8EN7PJ4532.run.scramble.avb</string></array>
-</dict></plist>
-P
-codesign -f -s - --entitlements "$out/app.entitlements" "$app"
+./app.sh "$out" -
 use() { perl -e 'alarm shift; exec @ARGV or die' 120 "$app/Contents/MacOS/sandboxed" feth0 feth1; }
 
 sw_vers
