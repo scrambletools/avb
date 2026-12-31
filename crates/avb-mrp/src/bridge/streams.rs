@@ -9,7 +9,7 @@ use core::time::Duration;
 
 use super::{Application, Config, Declarations, Forwarded, Port, PortId, SrClass, Talker, key};
 use crate::MacAddress;
-use crate::msrp::{self, ListenerState, TalkerDeclaration, TalkerFailure};
+use crate::msrp::{self, ListenerState, TalkerFailure};
 
 /// Failure codes (Table 46-15) the bridge declares.
 pub(super) mod failure {
@@ -19,12 +19,6 @@ pub(super) mod failure {
     pub const NOT_SR_CLASS_PRIORITY: u8 = 13;
     pub const FRAME_TOO_LARGE: u8 = 14;
 }
-
-/// Octets each frame takes on Ethernet beyond its payload: preamble and
-/// start of frame, header with a VLAN tag, frame check and interframe
-/// gap (34.4), and one for the class measurement intervals of neighbors
-/// differing (35.2.4.2).
-const FRAME_OVERHEAD: u64 = 8 + 18 + 4 + 12 + 1;
 
 /// A stream a port should forward, and what it reserves there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,15 +198,6 @@ fn class_of(config: &Config, priority: u8) -> Option<&SrClass> {
         .find(|class| class.domain.priority == priority)
 }
 
-/// The bandwidth a stream takes on Ethernet, in bits a second (34.4,
-/// 35.2.4.2).
-fn bandwidth(declaration: &TalkerDeclaration, class: &SrClass) -> u64 {
-    (u64::from(declaration.max_frame_size) + FRAME_OVERHEAD)
-        * 8
-        * u64::from(declaration.max_interval_frames)
-        * u64::from(class.intervals_per_second)
-}
-
 /// A stream asking for bandwidth on a port.
 struct Candidate {
     stream_id: u64,
@@ -264,7 +249,7 @@ fn admit(
                 stream_id: *stream_id,
                 class_index,
                 class_id: class.domain.class_id,
-                bandwidth: bandwidth(declaration, class),
+                bandwidth: declaration.bandwidth(class.intervals_per_second),
                 emergency: !declaration.rank,
                 since: forwarded
                     .get(&(*port_id, *stream_id))

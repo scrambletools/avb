@@ -266,6 +266,18 @@ fn a_stream_reserves_through_the_bridge() {
 }
 
 #[test]
+fn small_frames_reserve_a_minimum_ethernet_frame() {
+    let mut bridge = bridge_with(&[(1, gigabit()), (2, gigabit())]);
+    let mut talker = Station::new(1, 1);
+    let mut listener = Station::new(2, 2);
+    talker.talk(0, &advertise(STREAM, 24));
+    run(&mut bridge, &mut [&mut talker, &mut listener], 0, 1000);
+    listener.listen(1000, STREAM, ListenerState::Ready);
+    run(&mut bridge, &mut [&mut talker, &mut listener], 1000, 2000);
+    assert_eq!(bridge.idle_slope(PortId(2), CLASS_A), class_a_bandwidth(46));
+}
+
+#[test]
 fn a_port_whose_neighbor_is_not_as_capable_fails_the_talker() {
     let mut bridge = bridge_with(&[(1, gigabit()), (2, PortStatus::up(1000, false))]);
     let mut talker = Station::new(1, 3);
