@@ -1,5 +1,6 @@
 use std::ffi::CStr;
 
+#[cfg(any(feature = "server", test))]
 use avb_net::MacAddress;
 use avb_net::broker::Kind;
 
@@ -15,13 +16,13 @@ pub const HELPER_SIGNATURE: Option<&CStr> = Some(
     c"anchor apple generic and certificate leaf[subject.OU] = \"8EN7PJ4532\" and identifier \"run.scramble.avb-helper\"",
 );
 /// The team's own signature, or the App Store's on an app of the team.
-#[cfg(not(feature = "any-signature"))]
+#[cfg(all(feature = "server", not(feature = "any-signature")))]
 pub const APP_SIGNATURE: Option<&CStr> = Some(
     c"anchor apple generic and (certificate leaf[subject.OU] = \"8EN7PJ4532\" or (certificate leaf[field.1.2.840.113635.100.6.1.9] exists and entitlement[\"com.apple.application-identifier\"] = \"8EN7PJ4532.\"*))",
 );
 #[cfg(feature = "any-signature")]
 pub const HELPER_SIGNATURE: Option<&CStr> = None;
-#[cfg(feature = "any-signature")]
+#[cfg(all(feature = "server", feature = "any-signature"))]
 pub const APP_SIGNATURE: Option<&CStr> = None;
 
 pub const ASK: &CStr = c"ask";
@@ -51,6 +52,7 @@ pub const CLOSE: u64 = 5;
 pub const CLOCK: u64 = 6;
 
 /// AVTP, MSRP, MVRP and gPTP.
+#[cfg(any(feature = "server", test))]
 const ETHERTYPES: [u16; 4] = [0x22f0, 0x22ea, 0x88f5, 0x88f7];
 
 pub fn write_kind(message: &Message, kind: Kind) {
@@ -72,6 +74,7 @@ pub fn write_kind(message: &Message, kind: Kind) {
 }
 
 /// The kind asked for, where it is one the helper serves.
+#[cfg(any(feature = "server", test))]
 pub fn read_kind(message: &Message) -> Option<Kind> {
     match message.number(KIND) {
         1 => {

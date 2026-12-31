@@ -48,8 +48,6 @@ unsafe extern "C" {
     -> *const c_void;
     fn xpc_dictionary_set_fd(message: Raw, key: *const c_char, fd: c_int);
     fn xpc_dictionary_dup_fd(message: Raw, key: *const c_char) -> c_int;
-
-    fn dispatch_queue_create(label: *const c_char, attributes: Raw) -> Raw;
 }
 
 /// A reference counted XPC object.
@@ -232,16 +230,11 @@ impl Connection {
     }
 
     fn create(service: &CStr, flags: u64) -> Option<Self> {
-        // SAFETY: the names are live C strings, and a queue kept for good serves one connection.
-        unsafe {
-            let queue = dispatch_queue_create(service.as_ptr(), std::ptr::null_mut());
-            Object::owned(xpc_connection_create_mach_service(
-                service.as_ptr(),
-                queue,
-                flags,
-            ))
-            .map(Self)
-        }
+        // SAFETY: the name is a live C string, and a null queue is the default one.
+        let raw = unsafe {
+            xpc_connection_create_mach_service(service.as_ptr(), std::ptr::null_mut(), flags)
+        };
+        Object::owned(raw).map(Self)
     }
 
     fn raw(&self) -> Raw {

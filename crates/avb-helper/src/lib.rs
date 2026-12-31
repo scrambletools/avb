@@ -7,12 +7,13 @@
 mod client;
 #[cfg(target_os = "macos")]
 mod protocol;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "server"))]
 #[doc(hidden)]
 pub mod server;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "server"))]
 mod timesync;
 #[cfg(target_os = "macos")]
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 mod xpc;
 
 #[cfg(target_os = "macos")]

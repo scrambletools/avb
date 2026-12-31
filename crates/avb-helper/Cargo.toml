@@ -13,6 +13,9 @@ readme.workspace = true
 workspace = true
 
 [features]
+default = ["server"]
+# The helper's own side, which reads a private framework: left out of an app for the App Store.
+server = ["dep:objc2"]
 # Test builds only: takes any signature on either side.
 any-signature = []
 
@@ -20,7 +23,12 @@ any-signature = []
 avb-net = { workspace = true, features = ["std"] }
 block2 = "0.6"
 libc = "0.2"
-objc2 = "0.6"
+objc2 = { version = "0.6", optional = true }
+
+[[bin]]
+name = "avb-helper"
+path = "src/main.rs"
+required-features = ["server"]
 
 [[example]]
 name = "sandboxed"
