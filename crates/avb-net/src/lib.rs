@@ -14,7 +14,7 @@ pub use raw_ether::{MacAddress, ParseError};
 #[cfg(feature = "std")]
 pub use raw_ether::{capture, clock, interfaces, socket, stamped};
 
-#[cfg(all(feature = "std", target_os = "linux"))]
+#[cfg(all(feature = "std", any(target_os = "linux", target_os = "macos")))]
 pub use raw_ether::broker;
 
 #[cfg(feature = "std")]

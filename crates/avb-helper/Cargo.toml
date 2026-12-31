@@ -1,0 +1,26 @@
+[package]
+name = "avb-helper"
+description = "AVB for macOS apps in the App Sandbox: a helper that opens capture devices and reads the network's clock for them"
+version = "0.1.0"
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Test builds only: takes any signature on either side.
+any-signature = []
+
+[target.'cfg(target_os = "macos")'.dependencies]
+avb-net = { workspace = true, features = ["std"] }
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+
+[[example]]
+name = "sandboxed"

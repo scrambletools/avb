@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+agent=/Library/LaunchAgents/run.scramble.avb-helper.plist
+daemon=/Library/LaunchDaemons/run.scramble.avb-helper.devices.plist
+dseditgroup -o read access_bpf >/dev/null 2>&1 || dseditgroup -o create -r "Capture devices" access_bpf
+user=$(stat -f %u /dev/console)
+if [ "$user" != 0 ]; then
+    dseditgroup -o edit -a "$(id -un "$user")" -t user access_bpf
+fi
+launchctl bootstrap system "$daemon"
+if [ "$user" != 0 ]; then
+    launchctl bootstrap "gui/$user" "$agent"
+fi

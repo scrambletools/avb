@@ -42,6 +42,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "avb-helper"
+version = "0.1.0"
+dependencies = [
+ "avb-net",
+ "block2",
+ "libc",
+ "objc2",
+]
+
+[[package]]
 name = "avb-lite"
 version = "0.4.0"
 dependencies = [
@@ -58,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "avb-net"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "libc",
  "raw-ether",
@@ -532,9 +542,8 @@ dependencies = [
 
 [[package]]
 name = "raw-ether"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d66ef1a3463d64480a3365492192b67212ac859bb16dde19e727eeb0b1c64be"
+version = "0.2.4"
+source = "git+https://github.com/scrambletools/gptp?rev=268b8589ef445dcf7a87cf178a049a92363d7772#268b8589ef445dcf7a87cf178a049a92363d7772"
 dependencies = [
  "libc",
  "windows-sys",

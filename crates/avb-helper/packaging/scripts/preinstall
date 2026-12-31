@@ -1,0 +1,5 @@
+#!/bin/sh
+user=$(stat -f %u /dev/console)
+launchctl bootout "gui/$user/run.scramble.avb-helper" 2>/dev/null
+launchctl bootout system/run.scramble.avb-helper.devices 2>/dev/null
+exit 0

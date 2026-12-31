@@ -7,138 +7,17 @@
 
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use super::{ETHERTYPE_AVTP, ETHERTYPE_VLAN};
 use crate::MacAddress;
+use crate::broker::{Capture, Kind};
 
-/// `BIOCSSEESENT`: whether the device also sees frames this computer
-/// sends.
-const SEE_SENT: libc::c_ulong = 0x8004_4277;
-/// A receiver's capture buffer asked for, which the system caps at its
-/// own most (`debug.bpf_maxbufsize`): room for a reader held up a while.
-const RECEIVE_BUFFER: u32 = 1 << 20;
-/// A sender's, which reads nothing.
-const SEND_BUFFER: u32 = 1 << 12;
 /// How long before a departure `send_at` stops sleeping and waits out the
 /// rest awake, as a sleep can end that much late.
 const AWAKE_BEFORE: Duration = Duration::from_micros(200);
-
-/// One instruction of a BPF program (`struct bpf_insn`).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Instruction {
-    code: u16,
-    jt: u8,
-    jf: u8,
-    k: u32,
-}
-
-/// A BPF program (`struct bpf_program`).
-#[repr(C)]
-struct Program {
-    length: u32,
-    instructions: *mut Instruction,
-}
-
-/// A device's counts (`struct bpf_stat`).
-#[repr(C)]
-#[derive(Default)]
-struct Stats {
-    received: u32,
-    dropped: u32,
-}
-
-fn step(code: u16, jt: u8, jf: u8, k: u32) -> Instruction {
-    Instruction { code, jt, jf, k }
-}
-
-/// An interface request naming `interface`.
-fn request(interface: &str) -> io::Result<libc::ifreq> {
-    // SAFETY: ifreq is plain data, valid when zeroed.
-    let mut request: libc::ifreq = unsafe { zeroed() };
-    let bytes = interface.as_bytes();
-    if bytes.is_empty() || bytes.len() >= request.ifr_name.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("no interface named {interface}"),
-        ));
-    }
-    for (place, &byte) in request.ifr_name.iter_mut().zip(bytes) {
-        *place = byte as libc::c_char;
-    }
-    Ok(request)
-}
-
-/// A BPF request taking a pointer to a `u_int`.
-fn control(fd: &OwnedFd, code: libc::c_ulong, value: &mut u32) -> io::Result<()> {
-    // SAFETY: each request used here takes a pointer to a u_int, which
-    // lives through the call.
-    if unsafe { libc::ioctl(fd.as_raw_fd(), code, std::ptr::from_mut(value)) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn set_filter(fd: &OwnedFd, instructions: &mut [Instruction]) -> io::Result<()> {
-    let mut program = Program {
-        length: instructions.len() as u32,
-        instructions: instructions.as_mut_ptr(),
-    };
-    // SAFETY: `program` points at `instructions`, which both live through
-    // the call; the system copies the program.
-    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::BIOCSETF, &raw mut program) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// The first BPF device free, bound to `interface` with a buffer of
-/// `buffer` octets asked for, and the buffer it got.
-fn open_device(interface: &str, buffer: u32) -> io::Result<(OwnedFd, u32)> {
-    let mut denied = false;
-    let mut found = None;
-    for index in 0..256 {
-        let path = format!("/dev/bpf{index}\0");
-        // SAFETY: `path` is NUL-terminated and lives through the call.
-        let raw = unsafe { libc::open(path.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if raw >= 0 {
-            // SAFETY: `raw` is a descriptor this function just opened.
-            found = Some(unsafe { OwnedFd::from_raw_fd(raw) });
-            break;
-        }
-        match io::Error::last_os_error().raw_os_error() {
-            Some(libc::EBUSY) => {}
-            Some(libc::EACCES | libc::EPERM) => denied = true,
-            Some(libc::ENOENT) => break,
-            _ => {}
-        }
-    }
-    let Some(fd) = found else {
-        return Err(if denied {
-            io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                crate::Blocked::CaptureDevices,
-            )
-        } else {
-            io::Error::other("no free /dev/bpf device")
-        });
-    };
-    // The buffer is sized before the device is bound.
-    let mut size = buffer;
-    control(&fd, libc::BIOCSBLEN, &mut size)?;
-    let mut bound = request(interface)?;
-    // SAFETY: `bound` is a valid ifreq that lives through the call.
-    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::BIOCSETIF, &raw mut bound) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let mut length = 0;
-    control(&fd, libc::BIOCGBLEN, &mut length)?;
-    Ok((fd, length))
-}
 
 /// Waits up to `wait` (forever when `None`) for any of `fds` to have
 /// frames to read, giving the places of those that have. BPF devices are
@@ -193,24 +72,25 @@ pub fn paced_frames(_interface: &str) -> Option<u32> {
 }
 
 pub struct FrameSender {
-    fd: OwnedFd,
+    device: Capture,
 }
 
 impl FrameSender {
     pub fn open(interface: &str) -> io::Result<Self> {
-        let (fd, _) = open_device(interface, SEND_BUFFER)?;
-        // The frames written carry their own source address; and the
-        // device keeps none of the interface's, as it reads none.
-        control(&fd, libc::BIOCSHDRCMPLT, &mut 1)?;
-        control(&fd, SEE_SENT, &mut 0)?;
-        set_filter(&fd, &mut [step(0x06, 0, 0, 0)])?; // ret #0
-        Ok(Self { fd })
+        Ok(Self {
+            device: Capture::open(interface, Kind::Send)?,
+        })
     }
 
     pub fn send(&self, frame: &[u8]) -> io::Result<()> {
         // SAFETY: `frame` is valid for its length through the call.
-        let written =
-            unsafe { libc::write(self.fd.as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
+        let written = unsafe {
+            libc::write(
+                self.device.as_fd().as_raw_fd(),
+                frame.as_ptr().cast(),
+                frame.len(),
+            )
+        };
         if written < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -295,7 +175,7 @@ impl Pending {
 }
 
 pub struct FrameReceiver {
-    fd: OwnedFd,
+    device: Capture,
     pending: Mutex<Pending>,
     /// The device's drop count when last asked.
     dropped_before: AtomicU32,
@@ -303,76 +183,31 @@ pub struct FrameReceiver {
 
 impl FrameReceiver {
     pub fn open(interface: &str, subtype: u8, destinations: &[MacAddress]) -> io::Result<Self> {
-        let (fd, length) = open_device(interface, RECEIVE_BUFFER)?;
-        control(&fd, libc::BIOCIMMEDIATE, &mut 1)?;
-        // Not the frames this computer sends, as its own talkers'.
-        control(&fd, SEE_SENT, &mut 0)?;
-        // The destination, either of two, then the AVTP subtype, after a
-        // VLAN tag or not: the program a Linux socket takes, which BPF
-        // runs on the frame from its destination address on.
-        let halves = |mac: MacAddress| {
-            let mac = mac.0;
-            (
-                u32::from_be_bytes([mac[0], mac[1], mac[2], mac[3]]),
-                u32::from(u16::from_be_bytes([mac[4], mac[5]])),
-            )
+        let first = destinations[0];
+        let kind = Kind::Stream {
+            subtype,
+            destinations: [first, *destinations.get(1).unwrap_or(&first)],
         };
-        let (high, low) = halves(destinations[0]);
-        // With one destination the second test repeats the first.
-        let (other_high, other_low) = halves(*destinations.get(1).unwrap_or(&destinations[0]));
-        let mut program = [
-            step(0x20, 0, 0, 0),                         // 0: ld [0]
-            step(0x15, 0, 2, high),                      // 1: jeq #first[0..4], else 4
-            step(0x28, 0, 0, 4),                         // 2: ldh [4]
-            step(0x15, 4, 0, low),                       // 3: jeq #first[4..6], 8
-            step(0x20, 0, 0, 0),                         // 4: ld [0]
-            step(0x15, 0, 12, other_high),               // 5: jeq #second[0..4], else 18
-            step(0x28, 0, 0, 4),                         // 6: ldh [4]
-            step(0x15, 0, 10, other_low),                // 7: jeq #second[4..6], else 18
-            step(0x28, 0, 0, 12),                        // 8: ldh [12]
-            step(0x15, 0, 2, u32::from(ETHERTYPE_AVTP)), // 9: jeq #avtp
-            step(0x30, 0, 0, 14),                        // 10: ldb [14]
-            step(0x05, 0, 0, 4),                         // 11: ja 16
-            step(0x15, 0, 5, u32::from(ETHERTYPE_VLAN)), // 12: jeq #vlan
-            step(0x28, 0, 0, 16),                        // 13: ldh [16]
-            step(0x15, 0, 3, u32::from(ETHERTYPE_AVTP)), // 14: jeq #avtp
-            step(0x30, 0, 0, 18),                        // 15: ldb [18]
-            step(0x15, 0, 1, u32::from(subtype)),        // 16: jeq #subtype
-            step(0x06, 0, 0, u32::MAX),                  // 17: ret #-1
-            step(0x06, 0, 0, 0),                         // 18: ret #0
-        ];
-        set_filter(&fd, &mut program)?;
-        // A group address the interface takes only for root, and a stream
-        // tagged with a VLAN the system has not set up perhaps not at all:
-        // promiscuous, the device has every frame, which the filter sorts.
-        // A device stays promiscuous until it closes.
-        // SAFETY: BIOCPROMISC takes no argument.
-        if unsafe { libc::ioctl(fd.as_raw_fd(), libc::BIOCPROMISC as _) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // The counts start from here.
-        let mut stats = Stats::default();
-        // SAFETY: `stats` is a bpf_stat that lives through the call.
-        unsafe { libc::ioctl(fd.as_raw_fd(), libc::BIOCGSTATS, &raw mut stats) };
+        let device = Capture::open(interface, kind)?;
+        let length = device.buffer() as usize;
+        let dropped = device.dropped().unwrap_or(0);
         Ok(Self {
-            fd,
+            device,
             pending: Mutex::new(Pending {
-                data: vec![0; length.max(SEND_BUFFER) as usize],
+                data: vec![0; length],
                 start: 0,
                 end: 0,
             }),
-            dropped_before: AtomicU32::new(stats.dropped),
+            dropped_before: AtomicU32::new(dropped),
         })
     }
 
     pub fn dropped(&self) -> u64 {
-        let mut stats = Stats::default();
-        // SAFETY: `stats` is a bpf_stat that lives through the call.
-        if unsafe { libc::ioctl(self.fd.as_raw_fd(), libc::BIOCGSTATS, &raw mut stats) } < 0 {
+        let Ok(dropped) = self.device.dropped() else {
             return 0;
-        }
-        let before = self.dropped_before.swap(stats.dropped, Ordering::Relaxed);
-        u64::from(stats.dropped.wrapping_sub(before))
+        };
+        let before = self.dropped_before.swap(dropped, Ordering::Relaxed);
+        u64::from(dropped.wrapping_sub(before))
     }
 
     pub fn receive(
@@ -394,7 +229,7 @@ impl FrameReceiver {
             // Out of time, the device is still looked at once without
             // waiting.
             let wait = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-            if readable(&[self.fd.as_raw_fd()], wait)?.is_empty() {
+            if readable(&[self.device.as_fd().as_raw_fd()], wait)?.is_empty() {
                 return Ok(None);
             }
             let capacity = pending.data.len();
@@ -402,7 +237,7 @@ impl FrameReceiver {
             // call.
             let read = unsafe {
                 libc::read(
-                    self.fd.as_raw_fd(),
+                    self.device.as_fd().as_raw_fd(),
                     pending.data.as_mut_ptr().cast(),
                     capacity,
                 )
@@ -440,7 +275,7 @@ impl FrameReceiver {
         };
         let fds: Vec<RawFd> = receivers
             .iter()
-            .map(|receiver| receiver.fd.as_raw_fd())
+            .map(|receiver| receiver.device.as_fd().as_raw_fd())
             .collect();
         let mut ready = readable(&fds, wait)?;
         ready.extend(held);

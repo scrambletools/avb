@@ -14,7 +14,7 @@ readme = "README.md"
 # without std when their default feature is off.
 atdecc = { path = "crates/atdecc", version = "0.6.0", default-features = false }
 avb-mrp = { path = "crates/avb-mrp", version = "0.2.0", default-features = false }
-avb-net = { path = "crates/avb-net", version = "0.1.7", default-features = false }
+avb-net = { path = "crates/avb-net", version = "0.1.8", default-features = false }
 avb-stream = { path = "crates/avb-stream", version = "0.8.0" }
 # In its own repository, scrambletools/gptp.
 gptp = { version = "0.3.0", default-features = false }
@@ -24,3 +24,6 @@ unsafe_code = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[patch.crates-io]
+raw-ether = { git = "https://github.com/scrambletools/gptp", rev = "268b8589ef445dcf7a87cf178a049a92363d7772" }

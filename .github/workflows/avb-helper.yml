@@ -1,0 +1,34 @@
+name: AVB helper
+
+on:
+  push:
+    branches: [main, mac-helper]
+    paths: [crates/avb-helper/**, crates/avb-net/**, Cargo.lock, .github/workflows/avb-helper.yml]
+  pull_request:
+    paths: [crates/avb-helper/**, crates/avb-net/**, Cargo.lock, .github/workflows/avb-helper.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26, xcode-27]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: crates/avb-helper/packaging/signatures.sh
+      - run: cargo clippy -p avb-net -p avb-helper --all-targets --locked -- -D warnings
+      - run: cargo test -p avb-net -p avb-helper --locked
+      - run: crates/avb-helper/packaging/test.sh "$RUNNER_TEMP/helper"
+      - name: The helper's log
+        if: failure()
+        run: log show --last 10m --style compact --predicate 'process == "avb-helper" OR (eventMessage CONTAINS "avb" AND eventMessage CONTAINS "deny")' | tail -40
