@@ -13,6 +13,7 @@
 #![allow(unsafe_code)]
 
 use std::collections::{HashSet, VecDeque};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -55,6 +56,35 @@ pub(super) fn avb_enabled(name: &str) -> Option<bool> {
     Some(enabled.as_bool())
 }
 
+/// Whether the App Sandbox keeps this program from the framework, which then waits on answers that never come.
+fn shut_out() -> bool {
+    if std::env::var_os("APP_SANDBOX_CONTAINER_ID").is_none() {
+        return false;
+    }
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecTaskCreateFromSelf(allocator: *const c_void) -> *mut AnyObject;
+        fn SecTaskCopyValueForEntitlement(
+            task: *mut AnyObject,
+            entitlement: *const NSString,
+            error: *mut *mut c_void,
+        ) -> *mut AnyObject;
+    }
+    let entitlement = NSString::from_str("com.apple.security.device.audio-video-bridging");
+    // SAFETY: both give an object this program owns or null, and a CFString is an NSString.
+    unsafe {
+        let Some(task) = Retained::from_raw(SecTaskCreateFromSelf(std::ptr::null())) else {
+            return true;
+        };
+        let value = SecTaskCopyValueForEntitlement(
+            Retained::as_ptr(&task).cast_mut(),
+            &*entitlement,
+            std::ptr::null_mut(),
+        );
+        Retained::from_raw(value).is_none()
+    }
+}
+
 /// The framework's view of one interface, sending commands to this Mac's
 /// own entities and turning their answers into frames. [`super::Driver`]
 /// uses it; a program running a controller in a loop of its own can too.
@@ -86,8 +116,11 @@ pub struct Local {
 
 impl Local {
     /// The framework on interface `name`, for controller `controller`, or
-    /// `None` where it is missing or AVB is off on the interface.
+    /// `None` where it is missing, AVB is off on the interface, or the App Sandbox keeps the program from it.
     pub fn open(name: &str, controller: EntityId) -> Option<Self> {
+        if shut_out() {
+            return None;
+        }
         let base = AnyClass::get(c"AVBInterface")?;
         let ethernet = AnyClass::get(c"AVBEthernetInterface")?;
         let ns_name = NSString::from_str(name);
