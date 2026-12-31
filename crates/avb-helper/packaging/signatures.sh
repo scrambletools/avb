@@ -3,9 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 found=0
-while read -r line; do
-    requirement=$(printf '%b' "$line")
+while read -r requirement; do
     csreq -r="$requirement" -t
     found=$((found + 1))
-done < <(sed -n 's/^    c"\(anchor.*\)",$/\1/p' ../src/protocol.rs)
+done < <(sed -n 's/^    c"\(anchor.*\)",$/\1/p' ../src/protocol.rs | tr -d '\\')
 [ "$found" = 2 ]
