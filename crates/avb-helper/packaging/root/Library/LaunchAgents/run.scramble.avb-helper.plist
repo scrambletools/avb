@@ -7,6 +7,7 @@
     <array><string>/Library/Application Support/Scramble Tools/AVB Helper/avb-helper</string></array>
     <key>MachServices</key>
     <dict><key>8EN7PJ4532.run.scramble.avb.helper</key><true/></dict>
+    <key>ThrottleInterval</key><integer>1</integer>
     <key>ProcessType</key><string>Interactive</string>
 </dict>
 </plist>

@@ -36,7 +36,9 @@ ls -l /dev/bpf0 /dev/bpf63
 use
 echo "# After the helper was killed"
 pkill -x avb-helper
-use
+SECONDS=0
+until use; do [ $SECONDS -lt 30 ] || exit 1; done
+echo "back after $SECONDS s"
 echo "# Installed again over itself"
 sudo installer -pkg "$out"/avb-helper-*.pkg -target /
 use

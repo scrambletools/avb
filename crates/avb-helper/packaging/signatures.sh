@@ -6,5 +6,6 @@ found=0
 while read -r requirement; do
     csreq -r="$requirement" -t
     found=$((found + 1))
+# shellcheck disable=SC1003
 done < <(sed -n 's/^    c"\(anchor.*\)",$/\1/p' ../src/protocol.rs | tr -d '\\')
 [ "$found" = 2 ]
