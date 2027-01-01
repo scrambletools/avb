@@ -28,6 +28,7 @@ cat >"$out/distribution.xml" <<D
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
     <title>AVB Helper</title>
+    <welcome file="welcome.txt" mime-type="text/plain"/>
     <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
     <domains enable_localSystem="true"/>
     <volume-check><allowed-os-versions><os-version min="12.0"/></allowed-os-versions></volume-check>
@@ -36,5 +37,5 @@ cat >"$out/distribution.xml" <<D
     <pkg-ref id="run.scramble.avb-helper" version="$version">component.pkg</pkg-ref>
 </installer-gui-script>
 D
-productbuild --distribution "$out/distribution.xml" --package-path "$out" \
+productbuild --distribution "$out/distribution.xml" --package-path "$out" --resources resources \
     ${installer:+--sign "$installer"} "$out/avb-helper-$version.pkg"

@@ -17,6 +17,8 @@ for port in feth0 feth1; do sudo ifconfig $port up; done
 
 echo "# Without the helper"
 if use; then echo "it worked with no helper" >&2; exit 1; fi
+pkgutil --expand "$out"/avb-helper-*.pkg "$out/expanded"
+cmp resources/welcome.txt "$out/expanded/Resources/welcome.txt"
 echo "# With it"
 sudo installer -pkg "$out"/avb-helper-*.pkg -target /
 ls -l /dev/bpf0 /dev/bpf63

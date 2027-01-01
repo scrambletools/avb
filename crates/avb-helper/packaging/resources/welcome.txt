@@ -1,0 +1,3 @@
+AVB Helper adds AVB to the Mac App Store versions of plaa, foon and triib, so they can work with the AVB devices and streams on your network.
+
+The apps notice it by themselves and work without it too, with AVB off.
